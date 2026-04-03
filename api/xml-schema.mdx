@@ -1,0 +1,495 @@
+---
+title: "XML Schema"
+description: "MJCF schema concepts — default settings inheritance, the model compiler, URDF support, binary MJB format, and when to choose MJCF vs URDF."
+---
+
+This page covers the conceptual and structural aspects of the MJCF format: how the cascading default system works, how the compiler validates and processes the model, how to save and load binary models, and how URDF models integrate with MuJoCo.
+
+For the element-by-element attribute reference, see [XML Reference](/api/xml-reference).
+
+---
+
+## MJCF vs URDF
+
+MuJoCo supports two XML model formats. Choose based on your toolchain and requirements.
+
+<CardGroup cols={2}>
+  <Card title="MJCF (recommended)" icon="code">
+    MuJoCo's native format. Supports all MuJoCo features including tendons, equality constraints, advanced actuators, custom sensors, keyframes, default classes, and model attachments.
+
+    ```xml
+    <mujoco model="robot">
+      <option timestep="0.002"/>
+      <worldbody>
+        <body name="torso">
+          <freejoint/>
+          <geom type="box" size="0.1 0.1 0.15"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    ```
+  </Card>
+
+  <Card title="URDF (for compatibility)" icon="puzzle-piece">
+    Supported for compatibility with ROS, Gazebo, and other robotics tools. MuJoCo accepts URDF files via `MjModel.from_xml_path`, inferring equivalent MJCF constructs. Use MuJoCo-specific URDF extensions for advanced features.
+
+    ```xml
+    <?xml version="1.0"?>
+    <robot name="robot">
+      <link name="base_link">
+        <inertial><mass value="1.0"/></inertial>
+      </link>
+      <joint name="joint1" type="revolute">
+        <parent link="base_link"/>
+        <child link="link1"/>
+      </joint>
+    </robot>
+    ```
+  </Card>
+</CardGroup>
+
+**Feature comparison:**
+
+| Feature | MJCF | URDF |
+|---------|------|------|
+| Full physics control | Yes | Partial |
+| Tendons | Yes | No (use extensions) |
+| Equality constraints | Yes | No |
+| Default class inheritance | Yes | No |
+| Keyframes | Yes | No |
+| Advanced actuators | Yes | Partial |
+| Inertia from geoms | Yes | No |
+| ROS/Gazebo compatibility | No | Yes |
+| Mesh support | OBJ, STL, MSH | DAE, STL |
+
+<Tip>
+  If you receive a URDF from a robot manufacturer, load it directly with `MjModel.from_xml_path`. For models you create from scratch, use MJCF to access MuJoCo's full feature set.
+</Tip>
+
+---
+
+## Default settings — cascading inheritance
+
+MJCF uses a class-based default system that works like CSS: attributes defined in `<default>` propagate down to all matching elements, and more specific classes override less specific ones.
+
+### Global defaults
+
+Attributes set directly in `<default>` apply to all elements of that type across the entire model:
+
+```xml
+<default>
+  <geom rgba=".8 .6 .4 1" condim="3" friction="1 0.005 0.0001"/>
+  <joint damping="0.5" armature="0.01"/>
+</default>
+
+<worldbody>
+  <body>
+    <!-- This geom inherits rgba, condim, friction from default -->
+    <geom type="capsule" size="0.05" fromto="0 0 0  0 0 0.3"/>
+    <!-- This joint inherits damping=0.5 and armature=0.01 -->
+    <joint type="hinge" axis="0 1 0"/>
+  </body>
+</worldbody>
+```
+
+### Named classes and inheritance
+
+Nested `<default class="name">` blocks define named classes. A body sets its class with `childclass=`, which applies to all immediate children:
+
+```xml
+<default>
+  <!-- Global defaults -->
+  <geom rgba=".8 .6 .4 1" condim="3"/>
+  <joint damping="0.5" limited="true"/>
+
+  <!-- Named class for robot arm links -->
+  <default class="arm">
+    <geom rgba="0 0.5 0.8 1"/>
+    <joint range="-90 90"/>
+  </default>
+
+  <!-- Named class for gripper -->
+  <default class="gripper">
+    <geom rgba="0.8 0.2 0 1"/>
+    <joint range="0 45" damping="0.1"/>
+  </default>
+</default>
+
+<worldbody>
+  <body childclass="arm">
+    <!--
+      This geom uses:
+        rgba="0 0.5 0.8 1"  (from class "arm")
+        condim="3"          (from global default, not overridden)
+        friction=...        (from global default)
+    -->
+    <geom type="capsule" size="0.05" fromto="0 0 0 0 0 0.3"/>
+    <!--
+      This joint uses:
+        range="-90 90"  (from class "arm")
+        damping="0.5"   (from global default, not overridden by "arm")
+        limited="true"  (from global default)
+    -->
+    <joint name="shoulder" type="hinge" axis="0 1 0"/>
+
+    <!-- Nested body inherits "arm" from parent unless overridden -->
+    <body childclass="gripper" pos="0 0 0.3">
+      <geom type="box" size="0.04 0.02 0.01"/>
+      <!--
+        This joint uses:
+          range="0 45"    (from class "gripper")
+          damping="0.1"   (from class "gripper")
+          limited="true"  (from global default)
+      -->
+      <joint name="finger" type="slide" axis="1 0 0"/>
+    </body>
+  </body>
+</worldbody>
+```
+
+### Class attribute precedence
+
+The resolution order for any attribute, from highest to lowest priority:
+
+1. Attribute explicitly set on the element itself
+2. Class specified in the element's `class=` attribute
+3. Class inherited from the ancestor body's `childclass=`
+4. Global default (unnamed `<default>` block)
+5. MuJoCo built-in default
+
+```xml
+<default>
+  <joint damping="0.5"/>           <!-- 4: global default -->
+  <default class="arm">
+    <joint damping="1.0"/>         <!-- will be applied to childclass="arm" bodies -->
+  </default>
+</default>
+
+<worldbody>
+  <body childclass="arm">
+    <!-- damping=1.0 from class "arm" -->
+    <joint name="j1" type="hinge"/>
+
+    <!-- damping=2.0 explicitly set wins over everything -->
+    <joint name="j2" type="hinge" damping="2.0"/>
+
+    <!-- damping=0.5 from global default (class="global" overrides childclass) -->
+    <joint name="j3" type="hinge" class="main"/>
+  </body>
+</worldbody>
+```
+
+---
+
+## The model compiler
+
+When you call `MjModel.from_xml_string` or `MjModel.from_xml_path`, the compiler processes the MJCF in several phases:
+
+### 1. Parsing and validation
+
+The parser reads the XML and validates:
+- All required attributes are present
+- Attribute types match their declared type (int, real, keyword, etc.)
+- Referenced names (joints, geoms, bodies, meshes, etc.) exist
+- No duplicate names within a name category
+
+Errors in this phase raise `mujoco.FatalError`.
+
+### 2. Inertia inference
+
+If `compiler inertiafromgeom` is not `"false"`, bodies without explicit `<inertial>` elements have their inertia tensors computed from the volumes and densities of their child geoms.
+
+```xml
+<!-- inertiafromgeom="auto" (default): infer if no <inertial> element -->
+<body name="link">
+  <geom type="capsule" size="0.05 0.15" density="1000"/>
+  <!-- No <inertial> → compiler infers mass and inertia tensor from geom -->
+</body>
+
+<!-- Explicit inertia always overrides inference -->
+<body name="precise_link">
+  <inertial pos="0 0 0" mass="1.5" diaginertia="0.01 0.01 0.001"/>
+  <geom type="capsule" size="0.05 0.15"/>
+</body>
+```
+
+### 3. Contact rule computation
+
+MuJoCo automatically determines which pairs of geoms can collide based on `contype`/`conaffinity` bitmasks:
+
+```
+geoms i and j can collide iff:
+  (contype_i & conaffinity_j) != 0  OR  (contype_j & conaffinity_i) != 0
+```
+
+Additionally, the compiler automatically excludes contact between a body and its direct parent (and optionally grandparent) to prevent self-penetration.
+
+```xml
+<!-- Only geoms with matching type/affinity will have contacts detected -->
+<geom name="ground" contype="1" conaffinity="1"/>
+<geom name="robot_foot" contype="1" conaffinity="1"/>
+<geom name="visual_only" contype="0" conaffinity="0"/>
+```
+
+### 4. Default class resolution
+
+All elements have their effective attribute values resolved by merging the class hierarchy as described above.
+
+### 5. Array allocation and ID assignment
+
+The compiler assigns numeric IDs to all named entities and allocates the flat arrays in `MjModel` (e.g., `body_pos`, `geom_rgba`, `jnt_axis`).
+
+### 6. Mesh and asset processing
+
+Mesh files are loaded, normals computed, convex hulls constructed (if `compiler convexhull="true"`), and bounding boxes calculated.
+
+---
+
+## Binary MJB format
+
+Compiled `MjModel` objects can be saved to and loaded from a binary format (.mjb) that is faster to load than XML since it bypasses the compiler entirely.
+
+### Saving
+
+```python
+import mujoco
+
+model = mujoco.MjModel.from_xml_path('robot.xml')
+
+# Save compiled model as binary
+mujoco.mj_saveModel(model, 'robot.mjb', None, 0)
+```
+
+Alternatively, from the command line via the `simulate` application: **File → Save compiled model**.
+
+### Loading
+
+```python
+# Load binary model directly — no compilation step
+model = mujoco.MjModel.from_binary_path('robot.mjb')
+data  = mujoco.MjData(model)
+```
+
+<Warning>
+  MJB files are version-specific. A binary saved with MuJoCo 3.x cannot be loaded by MuJoCo 2.x, and vice versa. Always keep the source MJCF as the ground truth and regenerate the MJB if the MuJoCo version changes.
+</Warning>
+
+**When to use MJB:**
+- High-frequency model loading (e.g., spawning many parallel processes)
+- Distributing compiled models without exposing the MJCF source
+- Speeding up startup in production deployments
+
+---
+
+## URDF extensions
+
+MuJoCo extends URDF with a custom namespace (`mujoco:`) to expose MuJoCo-specific features:
+
+```xml
+<?xml version="1.0"?>
+<robot name="my_robot"
+       xmlns:mujoco="http://www.mujoco.org">
+
+  <!-- Global physics options -->
+  <mujoco:compiler
+      angle="radian"
+      inertiafromgeom="true"
+      meshdir="meshes/"/>
+
+  <mujoco:option timestep="0.005" gravity="0 0 -9.81"/>
+
+  <!-- Per-joint properties not available in URDF -->
+  <joint name="hip" type="revolute">
+    <mujoco:joint damping="0.5" armature="0.01" frictionloss="0.1"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.57" upper="1.57" effort="100" velocity="10"/>
+  </joint>
+
+  <!-- Per-link geom contact properties -->
+  <link name="foot">
+    <mujoco:geom condim="6" friction="1.5 0.1 0.1"/>
+    <collision>
+      <geometry><sphere radius="0.02"/></geometry>
+    </collision>
+  </link>
+
+  <!-- Actuators defined in URDF extension -->
+  <mujoco:actuator>
+    <position joint="knee" kp="200" kv="20"/>
+  </mujoco:actuator>
+
+  <!-- Custom sensors -->
+  <mujoco:sensor>
+    <accelerometer site="imu"/>
+    <gyro site="imu"/>
+  </mujoco:sensor>
+
+</robot>
+```
+
+### URDF → MJCF conversion
+
+MuJoCo internally converts URDF to MJCF during loading. For inspection or long-term storage, save the intermediate MJCF:
+
+```python
+import mujoco
+
+# Load from URDF
+model = mujoco.MjModel.from_xml_path('robot.urdf')
+
+# Save as MJCF for future editing (requires compiling from the last loaded XML)
+mujoco.mj_saveLastXML('robot_converted.xml', model, None, 0)
+```
+
+---
+
+## `<include>` and multi-file models
+
+Large models can be split across multiple files using `<include>`:
+
+```xml
+<!-- main.xml -->
+<mujoco model="humanoid">
+  <compiler meshdir="meshes/" texturedir="textures/"/>
+
+  <!-- Include sub-models — sections are merged into the parent -->
+  <include file="torso.xml"/>
+  <include file="left_arm.xml"/>
+  <include file="right_arm.xml"/>
+  <include file="legs.xml"/>
+
+  <!-- Sections defined here apply globally -->
+  <option timestep="0.002"/>
+  <actuator>
+    <include file="actuators.xml"/>
+  </actuator>
+</mujoco>
+```
+
+Included files must be valid XML fragments with the same element names that would appear in the parent file at the include location. They do not need their own `<mujoco>` root.
+
+---
+
+## Model validation tips
+
+<AccordionGroup>
+  <Accordion title="Check inertia validity">
+    Bodies with poorly conditioned inertia matrices trigger `mjWARN_INERTIA` warnings. Check `data.warning[mujoco.mjtWarning.mjWARN_INERTIA].number` after loading:
+
+    ```python
+    model = mujoco.MjModel.from_xml_path('robot.xml')
+    data  = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+
+    warn = data.warning[mujoco.mjtWarning.mjWARN_INERTIA]
+    if warn.number > 0:
+        print(f"Inertia warning at time {warn.lastinfo}")
+    ```
+  </Accordion>
+
+  <Accordion title="Verify contact configuration">
+    Print all active contacts to verify the collision setup:
+
+    ```python
+    mujoco.mj_step(model, data)
+    for i in range(data.ncon):
+        c = data.contact[i]
+        g1 = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, c.geom1) or str(c.geom1)
+        g2 = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, c.geom2) or str(c.geom2)
+        print(f"Contact {i}: {g1} ↔ {g2}, dist={c.dist:.4f}")
+    ```
+  </Accordion>
+
+  <Accordion title="Inspect compiled model sizes">
+    ```python
+    model = mujoco.MjModel.from_xml_path('robot.xml')
+    print(f"Bodies:     {model.nbody}")
+    print(f"Joints:     {model.njnt}")
+    print(f"Geoms:      {model.ngeom}")
+    print(f"Actuators:  {model.nu}")
+    print(f"Sensors:    {model.nsensor}")
+    print(f"qpos size:  {model.nq}")
+    print(f"qvel size:  {model.nv}")
+    ```
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Full default settings example
+
+The following shows a complete use of the default system across global defaults, named classes, and explicit overrides:
+
+```xml
+<mujoco model="multi_class_arm">
+  <compiler angle="degree"/>
+  <option timestep="0.002" gravity="0 0 -9.81"/>
+
+  <default>
+    <!-- Global defaults for all elements -->
+    <geom rgba=".8 .6 .4 1" condim="3" friction="1 0.005 0.0001"/>
+    <joint damping="0.5" armature="0.01" limited="true"/>
+    <motor ctrllimited="true" ctrlrange="-1 1"/>
+
+    <!-- Class for the main arm structure -->
+    <default class="arm">
+      <geom rgba="0 0.5 0.8 1"/>
+      <joint range="-90 90" stiffness="5"/>
+    </default>
+
+    <!-- Class for the gripper fingers -->
+    <default class="gripper">
+      <geom rgba="0.8 0.2 0 1" size="0.01"/>
+      <joint range="0 45" damping="0.1" stiffness="10"/>
+    </default>
+  </default>
+
+  <worldbody>
+    <light pos="0 0 3" dir="0 0 -1"/>
+    <geom type="plane" size="2 2 0.1" rgba=".9 .9 .9 1"/>
+
+    <!-- childclass="arm" cascades to all descendants until overridden -->
+    <body name="link1" pos="0 0 0.5" childclass="arm">
+      <joint name="shoulder" type="hinge" axis="0 1 0"/>
+      <!-- Uses arm rgba + global condim/friction -->
+      <geom type="capsule" size="0.05" fromto="0 0 -0.25  0 0 0.25"/>
+
+      <body name="link2" pos="0 0 0.25">
+        <!-- Inherits childclass="arm" from parent -->
+        <joint name="elbow" type="hinge" axis="0 1 0"/>
+        <geom type="capsule" size="0.04" fromto="0 0 -0.2  0 0 0.2"/>
+
+        <!-- Switch to gripper class for this sub-tree -->
+        <body name="palm" pos="0 0 0.2" childclass="gripper">
+          <geom type="box" size="0.04 0.03 0.01"/>
+
+          <body name="finger_l" pos="0.04 0 0.01">
+            <joint name="finger_l_joint" type="slide" axis="1 0 0"/>
+            <!-- Uses gripper rgba/size/damping/range -->
+            <geom type="box" size="0.015 0.01 0.02"/>
+          </body>
+
+          <body name="finger_r" pos="-0.04 0 0.01">
+            <joint name="finger_r_joint" type="slide" axis="-1 0 0"/>
+            <geom type="box" size="0.015 0.01 0.02"/>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <motor name="shoulder_act" joint="shoulder" gear="100"/>
+    <motor name="elbow_act" joint="elbow" gear="80"/>
+    <position name="grip_l" joint="finger_l_joint" kp="500" ctrlrange="0 0.04"/>
+    <position name="grip_r" joint="finger_r_joint" kp="500" ctrlrange="0 0.04"/>
+  </actuator>
+
+  <sensor>
+    <jointpos joint="shoulder" name="shoulder_pos"/>
+    <jointvel joint="shoulder" name="shoulder_vel"/>
+    <jointpos joint="elbow" name="elbow_pos"/>
+    <jointvel joint="elbow" name="elbow_vel"/>
+  </sensor>
+</mujoco>
+```

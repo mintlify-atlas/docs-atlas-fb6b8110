@@ -1,0 +1,172 @@
+---
+title: "Installation"
+description: "Install MuJoCo via pip, prebuilt binaries, or from source. Supports Python 3.10+, Linux, Windows, and macOS."
+---
+
+## Choose an installation method
+
+<Tabs>
+  <Tab title="Python (recommended)">
+
+    The Python package ships with a bundled copy of MuJoCo and is the easiest way to get started.
+
+    <Note>
+      Python 3.10 or later is required. The package supports Python 3.10, 3.11, 3.12, and 3.13.
+    </Note>
+
+    <Steps>
+      <Step title="Install the package">
+        Install `mujoco` from PyPI using pip:
+
+        <CodeGroup>
+
+        ```bash pip
+        pip install mujoco
+        ```
+
+        ```bash pip3
+        pip3 install mujoco
+        ```
+
+        </CodeGroup>
+
+        Pre-built wheels are available for Linux (x86-64 and AArch64), Windows (x86-64), and macOS (universal). Linux wheels target `manylinux2014`.
+      </Step>
+
+      <Step title="Verify the installation">
+        Confirm the package is installed correctly:
+
+        ```python
+        import mujoco
+        print(mujoco.__version__)
+        ```
+
+        You should see the version number printed, for example `3.7.0`.
+      </Step>
+
+      <Step title="Launch the interactive viewer (optional)">
+        The Python package includes MuJoCo's native interactive viewer:
+
+        ```bash
+        python -m mujoco.viewer
+        ```
+
+        This opens the `simulate` GUI. You can drag and drop any `.xml` or `.mjb` model file into the window.
+      </Step>
+    </Steps>
+
+  </Tab>
+
+  <Tab title="Prebuilt binaries">
+
+    Versioned releases are available as precompiled binary archives from the [GitHub releases page](https://github.com/google-deepmind/mujoco/releases). This gives you the C library, headers, and the `simulate` viewer without requiring Python.
+
+    **Supported platforms:**
+
+    | Platform | Architecture |
+    |---|---|
+    | Linux | x86-64, AArch64 |
+    | Windows | x86-64 |
+    | macOS | Universal (x86-64 + Apple Silicon) |
+
+    <Steps>
+      <Step title="Download the archive">
+        Go to the [releases page](https://github.com/google-deepmind/mujoco/releases) and download the archive for your platform, for example `mujoco-3.7.0-linux-x86_64.tar.gz`.
+      </Step>
+
+      <Step title="Extract the archive">
+
+        ```bash
+        tar -xzf mujoco-3.7.0-linux-x86_64.tar.gz
+        ```
+
+        The extracted directory contains:
+        - `bin/simulate` — the interactive viewer
+        - `include/mujoco/` — C headers
+        - `lib/` — shared libraries (`libmujoco.so` / `mujoco.dll` / `libmujoco.dylib`)
+        - `sample/` — sample programs including `basic.cc`
+      </Step>
+
+      <Step title="Run the viewer">
+        ```bash
+        ./bin/simulate /path/to/model.xml
+        ```
+
+        Or launch without arguments to open the file browser.
+      </Step>
+    </Steps>
+
+    <Note>
+      The tip of the `main` branch may be unstable. For production use, always download a versioned release.
+    </Note>
+
+  </Tab>
+
+  <Tab title="MJX (JAX backend)">
+
+    MuJoCo XLA (MJX) is a reimplementation of MuJoCo in JAX that runs on GPUs and TPUs. It is distributed as a separate package.
+
+    <Note>
+      MJX requires the `mujoco` Python package as a prerequisite. Install it first.
+    </Note>
+
+    <Steps>
+      <Step title="Install MuJoCo">
+        ```bash
+        pip install mujoco
+        ```
+      </Step>
+
+      <Step title="Install MJX">
+        ```bash
+        pip install mujoco-mjx
+        ```
+      </Step>
+
+      <Step title="Verify">
+        ```python
+        import mujoco
+        from mujoco import mjx
+
+        # MJX uses the same version as the core mujoco package
+        print(mujoco.__version__)
+
+        # Confirm MJX is importable
+        mjx_data = mjx.make_data(mjx.put_model(
+            mujoco.MjModel.from_xml_string("<mujoco/>")
+        ))
+        print("MJX ready")
+        ```
+      </Step>
+    </Steps>
+
+    MJX enables batched simulation across thousands of environments simultaneously and supports differentiable physics through JAX's automatic differentiation. See the [MJX integration guide](/integrations/mjx) for usage details.
+
+  </Tab>
+</Tabs>
+
+## Building from source
+
+Users who need a custom build — for example to enable specific compiler optimizations, link against a custom OpenGL stack, or modify the C source — can build MuJoCo from source. See the [build from source](https://mujoco.readthedocs.io/en/latest/programming#building-from-source) section of the official programming guide.
+
+<Warning>
+  The tip of the `main` branch may be unstable. Pin to a release tag when building from source for production use.
+</Warning>
+
+## C# and Unity bindings
+
+MuJoCo ships first-party C# bindings and a Unity plug-in, allowing MuJoCo simulations to run inside Unity projects. See the [Unity integration guide](/integrations/unity) for setup instructions.
+
+## Dependencies
+
+The Python package installs the following dependencies automatically:
+
+| Package | Purpose |
+|---|---|
+| `numpy` | Array types for simulation state |
+| `glfw` | Window management for the interactive viewer |
+| `pyopengl` | OpenGL bindings for rendering |
+| `absl-py` | Logging and flags |
+| `etils[epath]` | Path utilities |
+
+No additional system libraries are required on supported platforms — the MuJoCo shared library is bundled inside the wheel.

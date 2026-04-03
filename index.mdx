@@ -1,97 +1,85 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "MuJoCo"
+description: "A high-performance physics simulation library for robotics, biomechanics, and machine learning research."
 ---
 
-## Setting up
+## What is MuJoCo?
 
-Get your documentation site up and running in minutes.
+**MuJoCo** (Multi-Joint dynamics with Contact) is a general-purpose physics engine developed by Google DeepMind. It simulates the dynamics of articulated structures interacting with their environment — accurately, quickly, and at scale.
 
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
+MuJoCo is used across robotics research, reinforcement learning, biomechanics, and animation. It provides a C/C++ library with a C API, Python bindings, a JAX re-implementation for GPU/TPU acceleration, and a Unity plug-in.
 
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Installation" icon="download" href="/installation">
+    Install MuJoCo via pip or prebuilt binaries
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Run your first simulation in minutes
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Python bindings" icon="python" href="/integrations/python">
+    Use MuJoCo from Python with full C API parity
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="MuJoCo XLA (MJX)" icon="bolt" href="/integrations/mjx">
+    Run simulations on GPUs and TPUs with JAX
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## Key features
 
-Everything you need to create world-class documentation.
+<CardGroup cols={2}>
+  <Card title="Convex contact dynamics" icon="circle-nodes">
+    Combines generalized coordinates with optimization-based contact — the best of robotics and gaming physics engines.
+  </Card>
+  <Card title="MJCF modeling language" icon="file-code">
+    Human-readable XML format with a powerful default settings mechanism, inspired by CSS.
+  </Card>
+  <Card title="Flexible actuator model" icon="gears">
+    Unified model for motors, PD controllers, pneumatic cylinders, and biological muscles.
+  </Card>
+  <Card title="Interactive visualizer" icon="display">
+    Native 3D GUI with OpenGL rendering, real-time perturbations, shadows, and contact force visualization.
+  </Card>
+  <Card title="MJX — JAX backend" icon="microchip">
+    Re-implementation in JAX for GPU/TPU acceleration, batched simulation, and differentiable physics.
+  </Card>
+  <Card title="Engine plugins" icon="puzzle-piece">
+    Extend MuJoCo with custom sensors, actuators, and collision routines via the plugin API.
+  </Card>
+</CardGroup>
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
-  </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
-  </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
-  </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
+## How it works
 
-## Need inspiration?
+MuJoCo separates simulation into two core data structures:
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+- **`mjModel`** — the compiled model description, built once from an MJCF or URDF file. Treated as read-only at runtime.
+- **`mjData`** — the simulation workspace containing all time-varying state and intermediate results. Allocated per simulation instance.
+
+```c
+#include "mujoco.h"
+
+mjModel* m = mj_loadXML("model.xml", NULL, error, 1000);
+mjData* d  = mj_makeData(m);
+
+while (d->time < 10.0)
+    mj_step(m, d);
+
+mj_deleteData(d);
+mj_deleteModel(m);
+```
+
+## Explore the documentation
+
+<CardGroup cols={2}>
+  <Card title="Concepts" icon="book" href="/concepts/overview">
+    Understand MuJoCo's physics model, model elements, and computation pipeline
+  </Card>
+  <Card title="Programming guide" icon="code" href="/programming/simulation">
+    Learn to initialize models, run simulations, and use callbacks
+  </Card>
+  <Card title="C API reference" icon="brackets-curly" href="/api/functions">
+    Complete reference for all C functions, types, and global variables
+  </Card>
+  <Card title="XML reference" icon="file-xml" href="/api/xml-reference">
+    Complete MJCF element and attribute reference
+  </Card>
+</CardGroup>

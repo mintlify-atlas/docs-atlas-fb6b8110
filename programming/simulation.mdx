@@ -1,0 +1,470 @@
+---
+title: "Simulation"
+description: "Initialize models and data, run the simulation loop, manage state, multi-thread for sampling, use physics callbacks, and handle errors."
+---
+
+MuJoCo centers its runtime around two data structures: `mjModel` (immutable model description) and `mjData` (all mutable computation state). Both are always heap-allocated by library functions; never construct them directly.
+
+## Initialization
+
+<Steps>
+  <Step title="Load or compile an mjModel">
+    Six options are available depending on your workflow:
+
+    <CodeGroup>
+    ```c C
+    // Option 1: parse and compile XML from file
+    char errstr[1000];
+    mjModel* m = mj_loadXML("mymodel.xml", NULL, errstr, sizeof(errstr));
+
+    // Option 2: parse XML from a virtual file system
+    mjModel* m = mj_loadXML("mymodel.xml", vfs, errstr, sizeof(errstr));
+
+    // Option 3: load a precompiled binary MJB file
+    mjModel* m = mj_loadModel("mymodel.mjb", NULL);
+
+    // Option 4: deep-copy an existing mjModel
+    mjModel* m = mj_copyModel(NULL, mexisting);
+
+    // Option 5: compile from an mjSpec (programmatic model creation)
+    mjModel* m = mj_compile(spec, vfs);
+    ```
+
+    ```python Python
+    import mujoco
+
+    # From XML file
+    model = mujoco.MjModel.from_xml_path("mymodel.xml")
+
+    # From XML string
+    xml = """
+    <mujoco>
+      <worldbody>
+        <geom type="plane" size="1 1 0.1"/>
+        <body pos="0 0 1">
+          <freejoint/>
+          <geom type="sphere" size="0.1"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    model = mujoco.MjModel.from_xml_string(xml)
+    ```
+    </CodeGroup>
+
+    All functions return `NULL` (C) or raise an exception (Python) on failure. For `mj_loadXML`, a human-readable error description is placed in the `errstr` buffer.
+  </Step>
+
+  <Step title="Allocate mjData">
+    `mjData` is the workspace for all computations. It is model-specific and must match the `mjModel` it is used with.
+
+    <CodeGroup>
+    ```c C
+    // Create a fresh mjData
+    mjData* d = mj_makeData(m);
+
+    // Deep-copy from an existing mjData
+    mjData* d = mj_copyData(NULL, m, dexisting);
+    ```
+
+    ```python Python
+    data = mujoco.MjData(model)
+    ```
+    </CodeGroup>
+  </Step>
+
+  <Step title="Run your simulation, then free memory">
+    ```c C
+    // ... simulation here ...
+
+    mj_deleteData(d);
+    mj_deleteModel(m);
+    ```
+
+    In Python, `MjModel` and `MjData` are reference-counted; memory is released when the objects go out of scope.
+  </Step>
+</Steps>
+
+<Note>
+  All heap memory—including intermediate computation buffers—is allocated up front when `mj_makeData` is called. MuJoCo never calls `malloc`/`free` during a simulation step. The `memory` attribute in the MJCF `<size>` element controls the maximum arena allocation; if exceeded at runtime an error is raised.
+</Note>
+
+---
+
+## Simulation loop
+
+### Basic stepping
+
+The simplest loop runs passive dynamics (no control):
+
+```c C
+// Simulate until t = 10 seconds
+while (d->time < 10)
+    mj_step(m, d);
+```
+
+`mj_step` calls `mj_forward` to compute accelerations, then integrates forward by `mjModel.opt.timestep`.
+
+### Applying control
+
+<Tabs>
+  <Tab title="Control callback">
+    Install a callback before the loop. MuJoCo calls it at the optimal point in the pipeline — after position/velocity-dependent quantities are computed but before acceleration is needed:
+
+    ```c C
+    // Velocity damping controller
+    void mycontroller(const mjModel* m, mjData* d) {
+        if (m->nu == m->nv)
+            mju_scl(d->ctrl, d->qvel, -0.1, m->nv);
+    }
+
+    mjcb_control = mycontroller;
+
+    while (d->time < 10)
+        mj_step(m, d);
+    ```
+  </Tab>
+  <Tab title="Direct ctrl assignment">
+    Set `mjData.ctrl` (or `mjData.qfrc_applied` / `mjData.xfrc_applied`) before each step:
+
+    ```c C
+    while (d->time < 10) {
+        // set d->ctrl or d->qfrc_applied or d->xfrc_applied
+        mj_step(m, d);
+    }
+    ```
+
+    <Warning>
+      Controls set before `mj_step` are based on the previous time step's state. If your controller depends on up-to-date sensor readings, use the two-part stepping approach or a callback.
+    </Warning>
+  </Tab>
+  <Tab title="Two-part stepping">
+    Split the step so you can read freshly-computed intermediate results before providing control. Only works with single-step integrators (Euler, implicit, implicitfast):
+
+    ```c C
+    while (d->time < 10) {
+        mj_step1(m, d);  // position, velocity, sensor, energy
+        // read d->sensordata, d->xpos, etc., then set d->ctrl
+        mj_step2(m, d);  // actuation, acceleration, constraint, integrate
+    }
+    ```
+  </Tab>
+  <Tab title="Python">
+    ```python Python
+    import mujoco
+    import numpy as np
+
+    model = mujoco.MjModel.from_xml_path("mymodel.xml")
+    data = mujoco.MjData(model)
+
+    while data.time < 10:
+        # Proportional controller on joint 0
+        data.ctrl[0] = -0.5 * data.qpos[0]
+        mujoco.mj_step(model, data)
+    ```
+  </Tab>
+</Tabs>
+
+### Forward and inverse dynamics
+
+Beyond `mj_step`, you can call the dynamics functions directly:
+
+```c C
+// Forward dynamics: fills qacc, act_dot, and all intermediate results
+mj_forward(m, d);
+
+// Inverse dynamics: given qpos, qvel, qacc → fills qfrc_inverse
+mj_inverse(m, d);
+```
+
+`mj_forward` internally calls `mj_forwardSkip(m, d, mjSTAGE_NONE, 0)`, which decomposes into position-dependent, velocity-dependent, and acceleration-dependent stages. You can skip earlier stages when they have already been computed, approximately halving cost in structured sampling applications:
+
+```c C
+// Skip position-dependent computations (already done)
+mj_forwardSkip(m, d, mjSTAGE_POS, 0);
+
+// Skip position + velocity computations (both already done)
+mj_forwardSkip(m, d, mjSTAGE_VEL, 0);
+```
+
+<Tip>
+  Inverse dynamics are analytically exact and useful for computed torque control, system identification, and residual-force estimation. Enable `fwdinv` in `mjModel.opt.enableflags` to compare forward and inverse solutions and monitor solver quality.
+</Tip>
+
+---
+
+## State management
+
+### State components
+
+MuJoCo's state is partitioned into named components via the `mjtState` bitfield enum:
+
+| Component | Fields | Description |
+|-----------|--------|-------------|
+| `mjSTATE_QPOS` | `mjData.qpos` | Generalized positions |
+| `mjSTATE_QVEL` | `mjData.qvel` | Generalized velocities |
+| `mjSTATE_ACT` | `mjData.act` | Actuator activation states |
+| `mjSTATE_TIME` | `mjData.time` | Simulation time |
+| `mjSTATE_CTRL` | `mjData.ctrl` | Control inputs |
+| `mjSTATE_PHYSICS` | qpos + qvel + act + history | Time-integrated physics |
+| `mjSTATE_FULLPHYSICS` | physics + time + plugin\_state | Everything that advances in time |
+| `mjSTATE_INTEGRATION` | full physics + all user inputs | Full input to forward dynamics |
+
+### Copying and restoring state
+
+<CodeGroup>
+```c C
+// Copy integration state between two mjData instances
+mj_copyState(m, src, dst, mjSTATE_INTEGRATION);
+
+// Serialize to a flat array
+int sig  = mjSTATE_TIME | mjSTATE_QPOS | mjSTATE_CTRL;
+int size = mj_stateSize(m, sig);
+mjtNum* buf = mju_malloc(size * sizeof(mjtNum));
+mj_getState(m, d, buf, sig);   // d → buf
+mj_setState(m, d2, buf, sig);  // buf → d2
+mju_free(buf);
+```
+
+```python Python
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path("mymodel.xml")
+data  = mujoco.MjData(model)
+data2 = mujoco.MjData(model)
+
+mujoco.mj_step(model, data)  # advance once
+
+# Copy full integration state
+mujoco.mj_copyState(model, data, data2, mujoco.mjtState.mjSTATE_INTEGRATION)
+
+# Both will produce identical trajectories from here
+```
+</CodeGroup>
+
+### Resetting
+
+```c C
+// Reset to model reference configuration (qpos0), zero velocities and controls
+mj_resetData(m, d);
+
+// Reset to a named keyframe defined in the MJCF
+int kid = mj_name2id(m, mjOBJ_KEY, "home");
+mj_resetDataKeyframe(m, d, kid);
+```
+
+```python Python
+mujoco.mj_resetData(model, data)
+mujoco.mj_resetDataKeyframe(model, data, 0)  # keyframe index 0
+```
+
+---
+
+## Runtime model changes
+
+<Warning>
+  Direct `mjModel` mutation is risky. The safe, recommended approach is to edit the `mjSpec` and call `mj_recompile` — see [Model Editing](/programming/model-editing). Only modify `mjModel` directly when you need maximum runtime speed and understand the caveats below.
+</Warning>
+
+**Safe to change at runtime:**
+
+- Real-valued parameters in most cases (mass, stiffness, damping, gain parameters)
+- `geom_condim`, `geom_priority`, `light_castshadow`, `light_active`
+- `tex_data` (must call `mjr_uploadTexture` afterwards)
+- `hfield_data` (must call `mjr_uploadHField` afterwards)
+
+**Requires `mj_setConst` after change:**
+
+- `body_mass`, `body_inertia`, `body_ipos`, `body_iquat`
+- `body_pos`, `body_quat` (also invalidates BVH for static bodies)
+- `qpos0`, `qpos_spring`, `dof_armature`, `eq_data`
+
+**Unsafe (do not change at runtime):**
+
+- `geom_pos`, `geom_quat`, `geom_size`, `geom_rbound`
+- `geom_contype`, `geom_conaffinity` (unless you also update `body_contype`/`body_conaffinity`)
+- BVH and octree arrays
+
+```c C
+// Example: safe mass change + propagation
+m->body_mass[1] = 2.5;
+mj_setConst(m, d);  // propagate to derived constants
+```
+
+To save runtime changes back to XML use `mj_saveLastXML` or `mj_copyBack`. For guaranteed persistence, save as a binary MJB file:
+
+```c C
+mj_saveModel(m, "modified.mjb", NULL, 0);
+```
+
+---
+
+## Multi-threading for sampling
+
+MuJoCo's simulation is inherently serial over time, but many samples can run in parallel because they share the read-only `mjModel`. The pattern is one `mjData` per thread:
+
+```c C
+#include <omp.h>
+
+int nthread = omp_get_num_procs();
+omp_set_dynamic(0);
+omp_set_num_threads(nthread);
+
+// Allocate per-thread data
+mjData* d[64];
+for (int n = 0; n < nthread; n++)
+    d[n] = mj_makeData(m);
+
+// Parallel sampling section
+#pragma omp parallel
+{
+    int n = omp_get_thread_num();
+
+    // Initialize from a shared initial state
+    mj_copyState(m, dmain, d[n], mjSTATE_INTEGRATION);
+
+    // Run the worker — all writes are to d[n] only
+    worker(m, d[n]);
+}
+
+// Clean up
+for (int n = 0; n < nthread; n++)
+    mj_deleteData(d[n]);
+```
+
+Since all top-level API functions treat `mjModel` as `const`, no synchronization is needed between threads. Each thread writes exclusively to its own `mjData`.
+
+<Tip>
+  Copying only the integration state (`mj_copyState` with `mjSTATE_INTEGRATION`) is typically faster than `mj_copyData` and sufficient to produce identical trajectories. Combine with `mj_forwardSkip` and warm-starting (`qacc_warmstart`) for maximum throughput.
+</Tip>
+
+---
+
+## Physics callbacks
+
+Global function pointers allow user code to intercept specific points in the simulation pipeline.
+
+<Warning>
+  Callbacks are global and not thread-safe by default. For multi-threaded sampling they should either be absent (NULL) or be pure functions that do not write to shared state. For new code, prefer [engine plugins](/programming/extensions) which are fully thread-safe.
+</Warning>
+
+### Control callback
+
+```c C
+// Called after position/velocity computations, before actuation
+void mycontrol(const mjModel* m, mjData* d) {
+    // PD controller on joint 0
+    d->ctrl[0] = -100.0 * d->qpos[0] - 10.0 * d->qvel[0];
+}
+
+mjcb_control = mycontrol;
+```
+
+### Sensor callback
+
+```c C
+// Called once per sensor evaluation stage (position, velocity, acceleration)
+void mysensor(const mjModel* m, mjData* d, int stage) {
+    if (stage == mjSTAGE_ACC) {
+        // Write to d->sensordata for user-defined sensors
+        d->sensordata[0] = my_custom_measurement(m, d);
+    }
+}
+
+mjcb_sensor = mysensor;
+```
+
+### Contact filter callback
+
+```c C
+// Return 1 to discard the contact between geom1 and geom2
+int myfilter(const mjModel* m, mjData* d, int geom1, int geom2) {
+    // Skip contacts involving geom index 5
+    return (geom1 == 5 || geom2 == 5) ? 1 : 0;
+}
+
+mjcb_contactfilter = myfilter;
+```
+
+### Available callbacks
+
+| Callback | Signature | Purpose |
+|----------|-----------|---------|
+| `mjcb_control` | `(const mjModel*, mjData*)` | Inject control signals |
+| `mjcb_sensor` | `(const mjModel*, mjData*, int stage)` | Custom sensor values |
+| `mjcb_contactfilter` | `(const mjModel*, mjData*, int g1, int g2) → int` | Suppress contacts |
+| `mjcb_act_dyn` | `(const mjModel*, mjData*, int id) → mjtNum` | Custom actuator dynamics |
+| `mjcb_act_gain` | `(const mjModel*, mjData*, int id) → mjtNum` | Custom actuator gain |
+| `mjcb_act_bias` | `(const mjModel*, mjData*, int id) → mjtNum` | Custom actuator bias |
+| `mjcb_time` | `() → mjtNum` | High-resolution timer (required for profiling) |
+
+---
+
+## Error handling
+
+### Fatal errors
+
+`mju_error` is called for unrecoverable conditions. By default it logs to `MUJOCO_LOG.TXT`, prints to stdout, and exits the process. Install a custom handler to override:
+
+```c C
+// Custom error handler — must NOT return
+void my_error_handler(const char* msg) {
+    fprintf(stderr, "MuJoCo fatal error: %s\n", msg);
+    exit(EXIT_FAILURE);
+}
+
+mju_user_error = my_error_handler;
+```
+
+Model loading functions (`mj_loadXML`, `mj_loadModel`) return `NULL` on failure without calling `mju_error`, so they are safe to call interactively:
+
+```c C
+char err[1000];
+mjModel* m = mj_loadXML("model.xml", NULL, err, sizeof(err));
+if (!m) {
+    fprintf(stderr, "Load error: %s\n", err);
+    // recover, do not exit
+}
+```
+
+### Warnings
+
+Warnings indicate recoverable numerical issues. They accumulate in `mjData.warning`:
+
+```c C
+// Check if any warnings were triggered since last reset
+for (int i = 0; i < mjNWARNING; i++) {
+    if (d->warning[i].number > 0) {
+        printf("Warning %d triggered %d times\n", i, d->warning[i].number);
+    }
+}
+```
+
+Install a custom warning handler to redirect warning text (e.g. to a GUI console):
+
+```c C
+void my_warning_handler(const char* msg) {
+    log_to_ui(msg);  // do not exit
+}
+
+mju_user_warning = my_warning_handler;
+```
+
+### Diagnostics
+
+```c C
+// Average time per mj_step call (requires mjcb_time to be installed)
+mjtNum avg_step = d->timer[mjTIMER_STEP].duration
+                / mjMAX(1, d->timer[mjTIMER_STEP].number);
+
+// Constraint solver iterations on last step
+int iters = d->solver_niter;
+
+// Maximum arena usage since last reset (helps size the memory attribute)
+size_t max_arena = d->maxuse_arena;
+
+// Forward/inverse discrepancy when fwdinv flag is enabled
+mjtNum fwdinv_force = d->solver_fwdinv[0];
+mjtNum fwdinv_constr = d->solver_fwdinv[1];
+```

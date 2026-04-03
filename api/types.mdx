@@ -1,0 +1,435 @@
+---
+title: "API Types"
+description: "Reference for all major C types in the MuJoCo API, including core data structures (mjModel, mjData, mjSpec), physics option structs, contact data, visualization types, and all mjtXxx enum types."
+---
+
+MuJoCo defines a large number of types. They fall into four categories:
+
+- **Primitive types** (`mjtNum`, `mjtByte`, `mjtSize`) used throughout the API.
+- **Enum types** (`mjtXxx`) for categorical values such as geom shapes, joint types, and solver algorithms.
+- **Struct types** for model data, simulation state, physics options, contacts, and visualization.
+- **Function pointer types** for user-defined callbacks.
+
+<Note>
+The API does not use enum types directly in function signatures — it uses plain `int`. This makes the API compiler-independent (the C standard does not fix the width of `enum`). For readability, use the `mjtXxx` constants when passing values to API functions.
+</Note>
+
+---
+
+## Primitive types
+
+<ResponseField name="mjtNum" type="typedef double mjtNum">
+  The floating-point type used throughout the simulator. Defined as `double` by default. Can be changed to `float` by defining `mjUSESINGLE`, but the precompiled library always uses double precision.
+
+  ```c
+  #ifndef mjUSESINGLE
+    typedef double mjtNum;
+    #define mjMINVAL  1E-15   // minimum value in any denominator
+  #else
+    typedef float  mjtNum;
+    #define mjMINVAL  1E-15f
+  #endif
+  ```
+</ResponseField>
+
+<ResponseField name="mjtByte" type="typedef unsigned char mjtByte">
+  Byte type used to represent boolean variables and small flags throughout the API.
+
+  ```c
+  typedef unsigned char mjtByte;
+  ```
+</ResponseField>
+
+<ResponseField name="mjtSize" type="typedef int64_t mjtSize">
+  Size type used for buffer sizes and array dimensions in `mjModel`.
+
+  ```c
+  typedef int64_t mjtSize;
+  ```
+</ResponseField>
+
+---
+
+## Core data structures
+
+### mjModel
+
+The compiled, read-only model description. Created by `mj_loadXML` or `mj_compile` and freed by `mj_deleteModel`. Contains all static model data: sizes, topology, physics parameters, and pre-computed arrays.
+
+<ResponseField name="mjModel" type="struct">
+  <Expandable title="Size fields">
+    <ResponseField name="nq" type="mjtSize">Number of generalized coordinates (dimension of `qpos`).</ResponseField>
+    <ResponseField name="nv" type="mjtSize">Degrees of freedom (dimension of `qvel`, `qacc`).</ResponseField>
+    <ResponseField name="nu" type="mjtSize">Number of actuators/controls (dimension of `ctrl`).</ResponseField>
+    <ResponseField name="na" type="mjtSize">Number of actuator activation states.</ResponseField>
+    <ResponseField name="nbody" type="mjtSize">Number of bodies (including the world body at index 0).</ResponseField>
+    <ResponseField name="njnt" type="mjtSize">Number of joints.</ResponseField>
+    <ResponseField name="ngeom" type="mjtSize">Number of geoms.</ResponseField>
+    <ResponseField name="nsite" type="mjtSize">Number of sites.</ResponseField>
+    <ResponseField name="ncam" type="mjtSize">Number of cameras.</ResponseField>
+    <ResponseField name="nlight" type="mjtSize">Number of lights.</ResponseField>
+    <ResponseField name="ntendon" type="mjtSize">Number of tendons.</ResponseField>
+    <ResponseField name="nsensor" type="mjtSize">Number of sensors.</ResponseField>
+    <ResponseField name="nactuator" type="mjtSize">Alias: `nu` (number of actuators).</ResponseField>
+    <ResponseField name="nkey" type="mjtSize">Number of keyframes.</ResponseField>
+    <ResponseField name="nmocap" type="mjtSize">Number of mocap bodies.</ResponseField>
+    <ResponseField name="neq" type="mjtSize">Number of equality constraints.</ResponseField>
+  </Expandable>
+
+  <Expandable title="Embedded structs">
+    <ResponseField name="opt" type="mjOption">Physics simulation options (timestep, gravity, integrator, solver, etc.).</ResponseField>
+    <ResponseField name="vis" type="mjVisual">Visualization options (colors, scales, rendering quality).</ResponseField>
+    <ResponseField name="stat" type="mjStatistic">Model statistics computed at default pose (mean inertia, mass, size, spatial extent).</ResponseField>
+  </Expandable>
+
+  <Expandable title="Key arrays">
+    <ResponseField name="qpos0" type="mjtNum* (nq)">Default generalized coordinates (reference pose).</ResponseField>
+    <ResponseField name="body_parentid" type="int* (nbody)">Parent body ID for each body.</ResponseField>
+    <ResponseField name="jnt_type" type="int* (njnt)">Joint type (`mjtJoint`) for each joint.</ResponseField>
+    <ResponseField name="geom_type" type="int* (ngeom)">Geom type (`mjtGeom`) for each geom.</ResponseField>
+    <ResponseField name="actuator_gainprm" type="mjtNum* (nu × mjNGAIN)">Actuator gain parameters.</ResponseField>
+    <ResponseField name="actuator_dynprm" type="mjtNum* (nu × mjNDYN)">Actuator dynamics parameters.</ResponseField>
+    <ResponseField name="actuator_biasprm" type="mjtNum* (nu × mjNBIAS)">Actuator bias parameters.</ResponseField>
+  </Expandable>
+</ResponseField>
+
+### mjData
+
+The simulation workspace. Holds all state and intermediate computations. Created by `mj_makeData`, freed by `mj_deleteData`. Unlike `mjModel`, `mjData` is mutable and updated on every call to `mj_step` or `mj_forward`.
+
+<ResponseField name="mjData" type="struct">
+  <Expandable title="State (main inputs/outputs)">
+    <ResponseField name="time" type="mjtNum">Current simulation time in seconds.</ResponseField>
+    <ResponseField name="qpos" type="mjtNum* (nq)">Generalized position coordinates.</ResponseField>
+    <ResponseField name="qvel" type="mjtNum* (nv)">Generalized velocities.</ResponseField>
+    <ResponseField name="qacc" type="mjtNum* (nv)">Generalized accelerations (computed by `mj_forward`).</ResponseField>
+    <ResponseField name="act" type="mjtNum* (na)">Actuator activation states.</ResponseField>
+    <ResponseField name="ctrl" type="mjtNum* (nu)">Actuator controls (set by user before `mj_step`).</ResponseField>
+    <ResponseField name="qfrc_applied" type="mjtNum* (nv)">User-applied generalized forces.</ResponseField>
+    <ResponseField name="xfrc_applied" type="mjtNum* (nbody × 6)">User-applied Cartesian forces and torques per body.</ResponseField>
+  </Expandable>
+
+  <Expandable title="Position-dependent (computed by mj_fwdPosition / mj_kinematics)">
+    <ResponseField name="xpos" type="mjtNum* (nbody × 3)">Cartesian position of each body frame.</ResponseField>
+    <ResponseField name="xquat" type="mjtNum* (nbody × 4)">Cartesian orientation quaternion of each body frame.</ResponseField>
+    <ResponseField name="xmat" type="mjtNum* (nbody × 9)">Cartesian orientation matrix of each body frame.</ResponseField>
+    <ResponseField name="xipos" type="mjtNum* (nbody × 3)">Cartesian position of each body's center of mass.</ResponseField>
+    <ResponseField name="geom_xpos" type="mjtNum* (ngeom × 3)">Cartesian position of each geom.</ResponseField>
+    <ResponseField name="site_xpos" type="mjtNum* (nsite × 3)">Cartesian position of each site.</ResponseField>
+    <ResponseField name="cam_xpos" type="mjtNum* (ncam × 3)">Cartesian position of each camera.</ResponseField>
+  </Expandable>
+
+  <Expandable title="Contacts and constraints">
+    <ResponseField name="ncon" type="int">Number of detected contacts in the current step.</ResponseField>
+    <ResponseField name="contact" type="mjContact* (ncon)">Array of contact data structures (allocated in arena).</ResponseField>
+    <ResponseField name="nefc" type="int">Total number of constraint rows (equality + friction + limit + contact).</ResponseField>
+  </Expandable>
+
+  <Expandable title="Sensors and diagnostics">
+    <ResponseField name="sensordata" type="mjtNum* (nsensordata)">Sensor data output array, filled by `mj_forward`.</ResponseField>
+    <ResponseField name="energy" type="mjtNum[2]">Potential and kinetic energy (computed only when `mjENBL_ENERGY` is set).</ResponseField>
+    <ResponseField name="warning" type="mjWarningStat[mjNWARNING]">Warning statistics for each warning type.</ResponseField>
+    <ResponseField name="timer" type="mjTimerStat[mjNTIMER]">Timer statistics (requires `mjcb_time` callback).</ResponseField>
+  </Expandable>
+
+  <Expandable title="Mocap">
+    <ResponseField name="mocap_pos" type="mjtNum* (nmocap × 3)">Positions of mocap bodies (set by user).</ResponseField>
+    <ResponseField name="mocap_quat" type="mjtNum* (nmocap × 4)">Orientations of mocap bodies (set by user).</ResponseField>
+  </Expandable>
+</ResponseField>
+
+### mjSpec
+
+High-level model specification for programmatic model creation and editing. Created by `mj_makeSpec` or `mj_parseXML`, freed by `mj_deleteSpec`. Use the `mjs_addXxx` functions to populate it, then call `mj_compile` to produce an `mjModel`.
+
+```c
+mjSpec* s = mj_makeSpec();
+mjsBody* body = mjs_addBody(mjs_findBody(s, "world"), NULL);
+mjs_setString(body->name, "my_body");
+mjModel* m = mj_compile(s, NULL);
+mj_deleteSpec(s);
+```
+
+### mjOption
+
+Physics simulation options embedded in `mjModel` as `m->opt`. Modify a copy with `mj_defaultOption` and assign before compiling, or set directly in the MJCF `<option>` element.
+
+<ResponseField name="mjOption" type="struct">
+  <Expandable title="Fields">
+    <ResponseField name="timestep" type="mjtNum">Simulation timestep in seconds. Default: 0.002.</ResponseField>
+    <ResponseField name="gravity" type="mjtNum[3]">Gravitational acceleration vector. Default: `{0, 0, -9.81}`.</ResponseField>
+    <ResponseField name="wind" type="mjtNum[3]">Wind velocity for aerodynamic forces. Default: `{0, 0, 0}`.</ResponseField>
+    <ResponseField name="density" type="mjtNum">Density of the surrounding medium (for drag). Default: 0.</ResponseField>
+    <ResponseField name="viscosity" type="mjtNum">Viscosity of the surrounding medium. Default: 0.</ResponseField>
+    <ResponseField name="integrator" type="int (mjtIntegrator)">Time integration algorithm. Default: `mjINT_EULER`.</ResponseField>
+    <ResponseField name="solver" type="int (mjtSolver)">Constraint solver algorithm. Default: `mjSOL_NEWTON`.</ResponseField>
+    <ResponseField name="iterations" type="int">Maximum solver iterations. Default: 100.</ResponseField>
+    <ResponseField name="tolerance" type="mjtNum">Main solver convergence tolerance. Default: 1e-8.</ResponseField>
+    <ResponseField name="cone" type="int (mjtCone)">Friction cone type: pyramidal or elliptic. Default: `mjCONE_PYRAMIDAL`.</ResponseField>
+    <ResponseField name="disableflags" type="int">Bitmask of `mjtDisableBit` flags to disable pipeline stages.</ResponseField>
+    <ResponseField name="enableflags" type="int">Bitmask of `mjtEnableBit` flags to enable optional features.</ResponseField>
+    <ResponseField name="impratio" type="mjtNum">Ratio of friction-to-normal contact impedance. Default: 1.</ResponseField>
+  </Expandable>
+</ResponseField>
+
+### mjContact
+
+Result of a near-phase collision detection. Stored in `d->contact[0..ncon-1]`.
+
+<ResponseField name="mjContact" type="struct">
+  <Expandable title="Fields">
+    <ResponseField name="dist" type="mjtNum">Signed distance between nearest points. Negative means penetration.</ResponseField>
+    <ResponseField name="pos" type="mjtNum[3]">Position of the contact point: midpoint between the two geoms.</ResponseField>
+    <ResponseField name="frame" type="mjtNum[9]">Contact frame as a 3×3 matrix. The normal direction is `frame[0..2]`, pointing from geom[0] to geom[1].</ResponseField>
+    <ResponseField name="includemargin" type="mjtNum">Contact is included if `dist < includemargin` (= margin - gap).</ResponseField>
+    <ResponseField name="friction" type="mjtNum[5]">Friction coefficients: tangent1, tangent2, spin, roll1, roll2.</ResponseField>
+    <ResponseField name="solref" type="mjtNum[mjNREF]">Constraint solver reference parameters for normal direction.</ResponseField>
+    <ResponseField name="solimp" type="mjtNum[mjNIMP]">Constraint solver impedance parameters.</ResponseField>
+    <ResponseField name="dim" type="int">Contact space dimensionality: 1 (frictionless), 3, 4, or 6 (full friction).</ResponseField>
+    <ResponseField name="geom" type="int[2]">IDs of the two colliding geoms. `-1` for flex contacts.</ResponseField>
+    <ResponseField name="efc_address" type="int">Address in the constraint Jacobian (`efc_*` arrays). `-1` if not included in the solver.</ResponseField>
+  </Expandable>
+</ResponseField>
+
+### mjVisual
+
+Visualization options embedded in `mjModel` as `m->vis`. Controls rendering parameters, colors, scales, and the free camera default.
+
+Contains nested anonymous structs:
+- `global` — camera ID, FOV, line width, offscreen buffer size
+- `quality` — shadow map size, multisampling
+- `headlight` — ambient/diffuse/specular RGB
+- `map` — stiffness, fog, near/far clip planes
+- `scale` — sizes of decorative elements (force arrows, contact markers, joints)
+- `rgba` — colors of decorative elements
+
+---
+
+## Visualization types
+
+### mjvScene
+
+Abstract visualization scene. Populated by `mjv_updateScene` from model and data, then rendered by `mjr_render`.
+
+Key fields: `ngeom` (number of geoms in the scene), `geoms` (array of `mjvGeom`), `lights` (light sources), `camera` (stereo OpenGL cameras).
+
+### mjvCamera
+
+Camera configuration for the abstract visualizer.
+
+<ResponseField name="mjvCamera" type="struct">
+  <Expandable title="Fields">
+    <ResponseField name="type" type="int (mjtCamera)">Camera type: `mjCAMERA_FREE`, `mjCAMERA_TRACKING`, `mjCAMERA_FIXED`, or `mjCAMERA_USER`.</ResponseField>
+    <ResponseField name="fixedcamid" type="int">ID of the fixed camera (used when `type == mjCAMERA_FIXED`).</ResponseField>
+    <ResponseField name="trackbodyid" type="int">Body to track (used when `type == mjCAMERA_TRACKING`).</ResponseField>
+    <ResponseField name="lookat" type="mjtNum[3]">Free camera look-at point in world coordinates.</ResponseField>
+    <ResponseField name="distance" type="mjtNum">Free camera distance from look-at point.</ResponseField>
+    <ResponseField name="azimuth" type="mjtNum">Free camera azimuth angle in degrees.</ResponseField>
+    <ResponseField name="elevation" type="mjtNum">Free camera elevation angle in degrees.</ResponseField>
+  </Expandable>
+</ResponseField>
+
+### mjvOption
+
+Visualization display options passed to `mjv_updateScene`.
+
+Key fields: `flags` (bitmask of `mjtVisFlag` for toggling decorative elements), `geomgroup` (which geom groups to display), `label` (`mjtLabel`), `frame` (`mjtFrame`).
+
+### mjrContext
+
+OpenGL rendering context. Allocated with `mjr_makeContext`, freed with `mjr_freeContext`. Holds GPU resources: textures, meshes, shaders, framebuffers.
+
+---
+
+## Enum types
+
+### mjtGeom — geom shapes
+
+Used in `m->geom_type` and `m->site_type`.
+
+| Constant | Value | Description |
+|---|---|---|
+| `mjGEOM_PLANE` | 0 | Infinite plane |
+| `mjGEOM_HFIELD` | 1 | Height field |
+| `mjGEOM_SPHERE` | 2 | Sphere |
+| `mjGEOM_CAPSULE` | 3 | Capsule (cylinder with hemispherical caps) |
+| `mjGEOM_ELLIPSOID` | 4 | Ellipsoid |
+| `mjGEOM_CYLINDER` | 5 | Cylinder |
+| `mjGEOM_BOX` | 6 | Box |
+| `mjGEOM_MESH` | 7 | Triangulated mesh |
+| `mjGEOM_SDF` | 8 | Signed distance field (plugin-defined) |
+| `mjNGEOMTYPES` | 9 | Number of regular geom types |
+
+Rendering-only types (not usable in models, values start at 100): `mjGEOM_ARROW` (100), `mjGEOM_ARROW1`, `mjGEOM_ARROW2`, `mjGEOM_LINE`, `mjGEOM_LINEBOX`, `mjGEOM_FLEX`, `mjGEOM_SKIN`, `mjGEOM_LABEL`, `mjGEOM_TRIANGLE`, `mjGEOM_NONE` (1001).
+
+### mjtJoint — joint types
+
+Used in `m->jnt_type`. The number in parentheses is the number of positional coordinates.
+
+| Constant | Description |
+|---|---|
+| `mjJNT_FREE` | 6-DOF free joint: global position + orientation quaternion (7 coords) |
+| `mjJNT_BALL` | Ball joint: orientation quaternion relative to parent (4 coords, 3 DOF) |
+| `mjJNT_SLIDE` | Sliding joint along a body-fixed axis (1 coord) |
+| `mjJNT_HINGE` | Hinge rotation around a body-fixed axis (1 coord) |
+
+### mjtObj — object types
+
+Used by `mj_name2id` and `mj_id2name` to identify named objects.
+
+| Constant | Description |
+|---|---|
+| `mjOBJ_BODY` | Body |
+| `mjOBJ_JOINT` | Joint |
+| `mjOBJ_GEOM` | Geom |
+| `mjOBJ_SITE` | Site |
+| `mjOBJ_CAMERA` | Camera |
+| `mjOBJ_LIGHT` | Light |
+| `mjOBJ_MESH` | Mesh |
+| `mjOBJ_HFIELD` | Heightfield |
+| `mjOBJ_TEXTURE` | Texture |
+| `mjOBJ_MATERIAL` | Material |
+| `mjOBJ_PAIR` | Predefined geom contact pair |
+| `mjOBJ_EQUALITY` | Equality constraint |
+| `mjOBJ_TENDON` | Tendon |
+| `mjOBJ_ACTUATOR` | Actuator |
+| `mjOBJ_SENSOR` | Sensor |
+| `mjOBJ_KEY` | Keyframe |
+
+### mjtSolver — constraint solver algorithms
+
+Used in `m->opt.solver`.
+
+| Constant | Description |
+|---|---|
+| `mjSOL_PGS` | Projected Gauss-Seidel (dual formulation) |
+| `mjSOL_CG` | Conjugate gradient (primal formulation) |
+| `mjSOL_NEWTON` | Newton method (primal, default) |
+
+### mjtIntegrator — time integration
+
+Used in `m->opt.integrator`.
+
+| Constant | Description |
+|---|---|
+| `mjINT_EULER` | Semi-implicit Euler (default) |
+| `mjINT_RK4` | 4th-order Runge-Kutta (calls `mjcb_control` 4× per step) |
+| `mjINT_IMPLICIT` | Implicit in velocity (stable for stiff systems) |
+| `mjINT_IMPLICITFAST` | Implicit in velocity, without the RNE derivative (faster) |
+
+### mjtDisableBit — disable flags
+
+Bitmask constants for `m->opt.disableflags`. Each disables a specific pipeline stage or feature.
+
+```c
+mjDSBL_CONSTRAINT   = 1<<0   // entire constraint solver
+mjDSBL_EQUALITY     = 1<<1   // equality constraints
+mjDSBL_FRICTIONLOSS = 1<<2   // joint and tendon friction loss
+mjDSBL_LIMIT        = 1<<3   // joint and tendon limits
+mjDSBL_CONTACT      = 1<<4   // contact constraints
+mjDSBL_SPRING       = 1<<5   // passive spring forces
+mjDSBL_DAMPER       = 1<<6   // passive damping forces
+mjDSBL_GRAVITY      = 1<<7   // gravitational forces
+mjDSBL_CLAMPCTRL    = 1<<8   // clamp control to specified range
+mjDSBL_WARMSTART    = 1<<9   // warmstart constraint solver
+mjDSBL_FILTERPARENT = 1<<10  // remove collisions with parent body
+mjDSBL_ACTUATION    = 1<<11  // apply actuation forces
+mjDSBL_REFSAFE      = 1<<12  // integrator safety: ref[0] >= 2*timestep
+mjDSBL_SENSOR       = 1<<13  // sensors
+mjDSBL_MIDPHASE     = 1<<14  // mid-phase collision filtering
+mjDSBL_EULERDAMP    = 1<<15  // implicit joint damping in Euler integrator
+mjDSBL_AUTORESET    = 1<<16  // automatic reset on numerical issues
+mjDSBL_NATIVECCD    = 1<<17  // native convex collision detection
+mjDSBL_ISLAND       = 1<<18  // constraint island discovery
+```
+
+### mjtEnableBit — enable flags
+
+Bitmask constants for `m->opt.enableflags`. Enable optional features that are off by default.
+
+```c
+mjENBL_OVERRIDE  = 1<<0  // override contact parameters (use o_margin, o_solref, etc.)
+mjENBL_ENERGY    = 1<<1  // compute potential and kinetic energy into d->energy
+mjENBL_FWDINV    = 1<<2  // record forward-inverse comparison in d->solver_fwdinv
+mjENBL_INVDISCRETE  = 1<<3  // discrete-time inverse dynamics
+mjENBL_MULTICCD  = 1<<4  // multi-point convex collision detection (experimental)
+mjENBL_SLEEP     = 1<<5  // sleeping (experimental)
+```
+
+### mjtWarning — warning types
+
+Used to index `d->warning[mjNWARNING]`.
+
+| Constant | Description |
+|---|---|
+| `mjWARN_INERTIA` | Near-singular inertia matrix |
+| `mjWARN_CONTACTFULL` | Contact list is full (too many contacts) |
+| `mjWARN_CNSTRFULL` | Constraint list is full |
+| `mjWARN_VGEOMFULL` | Visual geom list is full |
+| `mjWARN_BADQPOS` | Bad (NaN or large) value in `qpos` |
+| `mjWARN_BADQVEL` | Bad value in `qvel` |
+| `mjWARN_BADQACC` | Bad value in `qacc` |
+| `mjWARN_BADCTRL` | Bad value in `ctrl` |
+
+### mjtConstraint — constraint types
+
+Used in `d->efc_type` to identify the type of each scalar constraint.
+
+| Constant | Description |
+|---|---|
+| `mjCNSTR_EQUALITY` | Equality constraint |
+| `mjCNSTR_FRICTION_DOF` | DOF friction |
+| `mjCNSTR_FRICTION_TENDON` | Tendon friction |
+| `mjCNSTR_LIMIT_JOINT` | Joint limit |
+| `mjCNSTR_LIMIT_TENDON` | Tendon limit |
+| `mjCNSTR_CONTACT_FRICTIONLESS` | Frictionless contact |
+| `mjCNSTR_CONTACT_PYRAMIDAL` | Frictional contact, pyramidal cone |
+| `mjCNSTR_CONTACT_ELLIPTIC` | Frictional contact, elliptic cone |
+
+### mjtState — state element flags
+
+Bitmask constants for use with `mj_getState`, `mj_setState`, `mj_stateSize`.
+
+```c
+mjSTATE_TIME        = 1<<0   // simulation time
+mjSTATE_QPOS        = 1<<1   // position
+mjSTATE_QVEL        = 1<<2   // velocity
+mjSTATE_ACT         = 1<<3   // actuator activation
+mjSTATE_CTRL        = 1<<6   // control
+mjSTATE_QFRC_APPLIED = 1<<7  // applied generalized force
+mjSTATE_XFRC_APPLIED = 1<<8  // applied Cartesian force/torque
+mjSTATE_EQ_ACTIVE   = 1<<9   // enable/disable constraints
+mjSTATE_MOCAP_POS   = 1<<10  // mocap body positions
+mjSTATE_MOCAP_QUAT  = 1<<11  // mocap body orientations
+
+// Convenience combinations
+mjSTATE_PHYSICS      = qpos | qvel | act | history
+mjSTATE_FULLPHYSICS  = time | physics | plugin
+mjSTATE_INTEGRATION  = fullphysics | user | warmstart
+```
+
+### mjtSensor — sensor types
+
+Sensors defined in MJCF. Key categories:
+
+- **Site sensors**: `mjSENS_TOUCH`, `mjSENS_ACCELEROMETER`, `mjSENS_VELOCIMETER`, `mjSENS_GYRO`, `mjSENS_FORCE`, `mjSENS_TORQUE`, `mjSENS_MAGNETOMETER`, `mjSENS_RANGEFINDER`
+- **Joint/tendon sensors**: `mjSENS_JOINTPOS`, `mjSENS_JOINTVEL`, `mjSENS_TENDONPOS`, `mjSENS_TENDONVEL`, `mjSENS_ACTUATORPOS`, `mjSENS_ACTUATORVEL`, `mjSENS_ACTUATORFRC`
+- **Frame sensors**: `mjSENS_FRAMEPOS`, `mjSENS_FRAMEQUAT`, `mjSENS_FRAMELINVEL`, `mjSENS_FRAMEANGVEL`, `mjSENS_FRAMELINACC`, `mjSENS_FRAMEANGACC`
+- **Global sensors**: `mjSENS_E_POTENTIAL`, `mjSENS_E_KINETIC`, `mjSENS_CLOCK`
+- **User-defined**: `mjSENS_USER` (data provided via `mjcb_sensor`)
+
+---
+
+## Function types (callbacks)
+
+```c
+typedef void (*mjfGeneric)(const mjModel* m, mjData* d);
+typedef int  (*mjfConFilt)(const mjModel* m, mjData* d, int geom1, int geom2);
+typedef void (*mjfSensor)(const mjModel* m, mjData* d, int stage);
+typedef mjtNum (*mjfAct)(const mjModel* m, const mjData* d, int id);
+typedef mjtNum (*mjfTime)(void);
+typedef int  (*mjfCollision)(const mjModel* m, const mjData* d,
+                              mjContact* con, int g1, int g2, mjtNum margin);
+```
+
+These are the types of global callbacks. See [Globals](/api/globals) for details on each callback.

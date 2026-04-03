@@ -1,0 +1,401 @@
+---
+title: "Visualization"
+description: "Render MuJoCo simulations using mjvScene and mjrContext — set up cameras, control the render loop, do offscreen rendering, and use the simulate app."
+---
+
+MuJoCo's native 3D visualizer is a two-stage pipeline. The first stage (prefix `mjv`) builds an abstract scene description independent of any graphics API. The second stage (prefix `mjr`) takes that description and renders it with OpenGL.
+
+This separation means:
+- Abstract visualization works without any GPU or display (useful for headless cloud environments).
+- You can substitute your own renderer while still using MuJoCo's scene-graph logic.
+- The two stages have clean, testable interfaces.
+
+---
+
+## Core data structures
+
+| Struct | Purpose |
+|--------|---------|
+| `mjvCamera` | Abstract camera with lookat, distance, azimuth, elevation |
+| `mjvOption` | Which categories of objects to include in the scene |
+| `mjvPerturb` | Mouse-driven perturbations applied to a selected body |
+| `mjvScene` | The populated abstract scene (geoms, lights, cameras) |
+| `mjrContext` | GPU-side resources: meshes, textures, framebuffers, fonts |
+
+---
+
+## Basic render loop
+
+Below is the complete pattern for a GLFW-based interactive viewer — a condensed version of the `basic.cc` code sample:
+
+```c C
+#include <GLFW/glfw3.h>
+#include <mujoco/mujoco.h>
+
+mjModel*    m   = NULL;
+mjData*     d   = NULL;
+mjvCamera   cam;
+mjvOption   opt;
+mjvScene    scn;
+mjrContext  con;
+mjvPerturb  pert;
+
+int main(void) {
+    // Load model
+    char err[1000];
+    m = mj_loadXML("mymodel.xml", NULL, err, sizeof(err));
+    d = mj_makeData(m);
+
+    // Initialize GLFW and create a window
+    glfwInit();
+    GLFWwindow* window = glfwCreateWindow(1200, 900, "MuJoCo", NULL, NULL);
+    glfwMakeContextCurrent(window);
+    glfwSwapInterval(1);   // request v-sync (60 fps)
+
+    // Initialize visualization data structures
+    mjv_defaultCamera(&cam);
+    mjv_defaultOption(&opt);
+    mjv_defaultPerturb(&pert);
+    mjr_defaultContext(&con);
+
+    // Create scene (up to 1000 geoms) and GPU context
+    mjv_makeScene(m, &scn, 1000);
+    mjr_makeContext(m, &con, mjFONTSCALE_100);
+
+    // Main loop: target real-time simulation at 60 fps
+    while (!glfwWindowShouldClose(window)) {
+        // Advance simulation by ~1/60 s
+        mjtNum simstart = d->time;
+        while (d->time - simstart < 1.0 / 60.0)
+            mj_step(m, d);
+
+        // Get current framebuffer dimensions
+        mjrRect viewport = {0, 0, 0, 0};
+        glfwGetFramebufferSize(window, &viewport.width, &viewport.height);
+
+        // Update abstract scene, then render
+        mjv_updateScene(m, d, &opt, &pert, &cam, mjCAT_ALL, &scn);
+        mjr_render(viewport, &scn, &con);
+
+        glfwSwapBuffers(window);
+        glfwPollEvents();
+    }
+
+    // Teardown
+    glfwTerminate();
+    mjv_freeScene(&scn);
+    mjr_freeContext(&con);
+    mj_deleteData(d);
+    mj_deleteModel(m);
+    return 0;
+}
+```
+
+---
+
+## Setting up a rendering context
+
+<Steps>
+  <Step title="Initialize default values">
+    Call `mjr_defaultContext` once before any rendering to zero-initialize the struct:
+
+    ```c C
+    mjrContext con;
+    mjr_defaultContext(&con);
+    ```
+  </Step>
+  <Step title="Create an OpenGL context and window">
+    GLFW (or any window library) must make an OpenGL context current in the calling thread before `mjr_makeContext`:
+
+    ```c C
+    GLFWwindow* window = glfwCreateWindow(1200, 900, "Demo", NULL, NULL);
+    glfwMakeContextCurrent(window);
+    ```
+  </Step>
+  <Step title="Build the mjrContext">
+    This uploads all model-specific GPU resources: meshes, textures, shadow-map FBOs, font bitmaps:
+
+    ```c C
+    mjr_makeContext(m, &con, mjFONTSCALE_100);
+    ```
+
+    When you load a different model, call `mjr_makeContext` again — it automatically frees the previous GPU resources.
+  </Step>
+  <Step title="Free when done">
+    ```c C
+    mjr_freeContext(&con);   // releases GPU resources, preserves capabilities flags
+    ```
+  </Step>
+</Steps>
+
+<Warning>
+  Never call `mjr_defaultContext` after `mjr_makeContext`. It will wipe the record of GPU allocations without freeing them, causing a GPU resource leak.
+</Warning>
+
+---
+
+## Camera control
+
+### Camera types
+
+`mjvCamera.type` determines what the camera tracks:
+
+| Type | Constant | Behavior |
+|------|----------|---------|
+| Free | `mjCAMERA_FREE` | Controlled by mouse; lookat point, distance, azimuth, elevation |
+| Tracking | `mjCAMERA_TRACKING` | Lookat locked to the CoM of `mjvCamera.trackbodyid` |
+| Fixed | `mjCAMERA_FIXED` | A camera defined in the model, identified by `mjvCamera.fixedcamid` |
+| User | `mjCAMERA_USER` | Abstract camera is ignored; low-level `mjvGLCamera` used directly |
+
+### Mouse camera control
+
+```c C
+// In your mouse-move callback:
+void mouse_move(GLFWwindow* w, double xpos, double ypos) {
+    // Compute normalized displacement in window coordinates
+    int width, height;
+    glfwGetWindowSize(w, &width, &height);
+    double dx = (xpos - lastx) / height;
+    double dy = (ypos - lasty) / height;
+
+    // Determine action based on pressed buttons
+    mjtMouse action;
+    if (button_left)   action = mjMOUSE_ROTATE_V;
+    if (button_middle) action = mjMOUSE_MOVE_V;
+    if (button_right)  action = mjMOUSE_ZOOM;
+
+    mjv_moveCamera(m, action, dx, dy, &scn, &cam);
+    lastx = xpos; lasty = ypos;
+}
+```
+
+### Perturbation control
+
+```c C
+// In mouse-press callback: initialize perturbation at selected body
+mjv_initPerturb(m, d, &scn, &pert);
+
+// In mouse-move callback: update perturbation reference pose
+mjv_movePerturb(m, d, action, dx, dy, &scn, &pert);
+
+// In simulation step: apply perturbation forces to mjData
+mjv_applyPerturbForce(m, d, &pert);
+// or, when paused, move the body directly:
+mjv_applyPerturbPose(m, d, &pert, /*flg_paused=*/1);
+```
+
+---
+
+## Updating and rendering the scene
+
+### Full scene update
+
+```c C
+// Clear the geom list and repopulate for the current simulation state
+mjv_updateScene(m, d, &opt, &pert, &cam, mjCAT_ALL, &scn);
+mjr_render(viewport, &scn, &con);
+```
+
+### Selective scene updates
+
+For performance or trajectory visualization, use finer-grained control:
+
+```c C
+// Update only the camera (fast: no geoms rebuilt)
+mjv_updateCamera(m, d, &cam, &scn);
+
+// Add geoms for the current state to an existing scene without clearing it
+// Useful for rendering a trajectory of states
+mjv_addGeoms(m, d, &opt, &pert, mjCAT_DYNAMIC, &scn);
+```
+
+**Geom categories** passed as the `catmask` argument:
+
+| Category | Constant | What it includes |
+|----------|----------|-----------------|
+| Static | `mjCAT_STATIC` | Geoms attached to the world body (body id 0) |
+| Dynamic | `mjCAT_DYNAMIC` | Geoms attached to all other bodies |
+| Decor | `mjCAT_DECOR` | Force arrows, inertia boxes, skeletons, constraint violations |
+| All | `mjCAT_ALL` | All of the above |
+
+### Scene rendering flags
+
+`mjvScene.flags` (indexed by `mjtRndFlag`) controls OpenGL rendering options:
+
+```c C
+// Disable shadows for faster rendering
+scn.flags[mjRND_SHADOW] = 0;
+
+// Enable wireframe mode
+scn.flags[mjRND_WIREFRAME] = 1;
+
+// Enable skybox
+scn.flags[mjRND_SKYBOX] = 1;
+```
+
+### Adding custom geoms
+
+Append custom geoms to the scene list after `mjv_updateScene`:
+
+```c C
+// Render an extra red sphere at a custom location
+mjvGeom* g = scn.geoms + scn.ngeom++;
+mjv_initGeom(g, mjGEOM_SPHERE, NULL, NULL, NULL, NULL);
+g->size[0]     = 0.05;
+g->pos[0]      = 1.0; g->pos[1] = 0.0; g->pos[2] = 0.5;
+g->rgba[0]     = 1.0; g->rgba[3] = 1.0;  // red, fully opaque
+```
+
+---
+
+## Off-screen rendering for headless environments
+
+MuJoCo supports rendering to an off-screen framebuffer without a display — suitable for cloud ML workloads, CI pipelines, and synthetic dataset generation.
+
+<Steps>
+  <Step title="Create a headless OpenGL context">
+    On Linux, use EGL or OSMesa. The MuJoCo Python bindings include helpers:
+
+    ```python Python
+    import mujoco
+    import mujoco.renderer
+
+    model = mujoco.MjModel.from_xml_path("mymodel.xml")
+    data  = mujoco.MjData(model)
+
+    renderer = mujoco.Renderer(model, height=480, width=640)
+    ```
+  </Step>
+  <Step title="Render a frame and read pixels">
+    ```python Python
+    mujoco.mj_forward(model, data)
+    renderer.update_scene(data)
+    pixels = renderer.render()   # returns (H, W, 3) uint8 numpy array
+    ```
+  </Step>
+  <Step title="C: switch to offscreen buffer">
+    In C, switch the active framebuffer before rendering:
+
+    ```c C
+    // Switch to the offscreen framebuffer
+    mjr_setBuffer(mjFB_OFFSCREEN, &con);
+
+    mjrRect viewport = {0, 0,
+        m->vis.global.offwidth,
+        m->vis.global.offheight};
+
+    mjv_updateScene(m, d, &opt, NULL, &cam, mjCAT_ALL, &scn);
+    mjr_render(viewport, &scn, &con);
+
+    // Read pixels back to CPU
+    int W = viewport.width, H = viewport.height;
+    unsigned char* rgb   = (unsigned char*)malloc(3 * W * H);
+    float*         depth = (float*)malloc(sizeof(float) * W * H);
+    mjr_readPixels(rgb, depth, viewport, &con);
+
+    // Switch back to window buffer
+    mjr_setBuffer(mjFB_WINDOW, &con);
+    ```
+  </Step>
+</Steps>
+
+The offscreen buffer resolution is set in the MJCF `<visual>` section:
+
+```xml XML
+<visual>
+  <global offwidth="1280" offheight="720"/>
+</visual>
+```
+
+### Pixel transfer utilities
+
+```c C
+// Read from active buffer to CPU
+mjr_readPixels(rgb, depth, viewport, &con);
+
+// Write from CPU to active buffer
+mjr_drawPixels(rgb, depth, viewport, &con);
+
+// GPU-side blit between window and offscreen buffers (fast)
+mjr_blitBuffer(src_viewport, dst_viewport, 0, 0, &con);
+```
+
+---
+
+## 2D overlays and decorations
+
+After `mjr_render` clears the viewport, draw 2D elements:
+
+```c C
+// Text overlay in the upper-left corner
+mjr_overlay(mjFONT_NORMAL, mjGRID_TOPLEFT, viewport,
+            "Time: %.3f", NULL, &con);
+
+// Draw a filled rectangle
+mjrRect rect = {10, 10, 200, 40};
+float rgba[4] = {0.0f, 0.0f, 0.0f, 0.5f};
+mjr_rectangle(rect, rgba[0], rgba[1], rgba[2], rgba[3]);
+
+// Render a time-series figure (sensor plot, etc.)
+mjvFigure fig;
+mjv_defaultFigure(&fig);
+// ... populate fig.linepnt, fig.linedata ...
+mjr_figure(rect, &fig, &con);
+```
+
+---
+
+## The `simulate` app as a reference implementation
+
+The `simulate` app (`simulate/simulate.cc` in the MuJoCo repository) is the most complete reference for MuJoCo visualization. It demonstrates:
+
+- Drag-and-drop model loading
+- Real-time physics with pause/reset
+- Built-in profiler (CPU timing per pipeline stage)
+- Sensor data plots
+- Mouse-driven perturbations
+- Physics parameter tuning through a UI panel
+- Plugin loading from a directory
+
+<CardGroup cols={2}>
+  <Card title="simulate.cc source" icon="code" href="https://github.com/google-deepmind/mujoco/blob/main/simulate/simulate.cc">
+    Full interactive viewer — the authoritative example of camera callbacks, perturbations, and the render loop.
+  </Card>
+  <Card title="basic.cc source" icon="code" href="https://github.com/google-deepmind/mujoco/blob/main/sample/basic.cc">
+    Minimal viewer (~200 lines) — the simplest complete render-loop example.
+  </Card>
+</CardGroup>
+
+### Key patterns from simulate
+
+**Loading plugins from a directory:**
+
+```c C
+// Scan a directory and auto-load all MuJoCo plugin libraries found there
+mj_loadAllPluginLibraries("/path/to/plugins/", NULL, 0);
+```
+
+**Ray-based object selection:**
+
+```c C
+// Convert window click to a selected geom
+mjtNum selpnt[3];
+int selgeom = mjv_select(m, d, &opt,
+                         (mjtNum)viewport.width / viewport.height,
+                         (mjtNum)x / viewport.width,
+                         1.0 - (mjtNum)y / viewport.height,
+                         &scn, selpnt, NULL);
+if (selgeom >= 0)
+    printf("Selected geom %d at (%.2f %.2f %.2f)\n",
+           selgeom, selpnt[0], selpnt[1], selpnt[2]);
+```
+
+**Stereo rendering:**
+
+```c C
+// Enable side-by-side stereo (no special hardware required)
+scn.stereo = mjSTEREO_SIDEBYSIDE;
+
+// Enable quad-buffered stereo (requires professional GPU)
+scn.stereo = mjSTEREO_QUADBUFFERED;
+```

@@ -1,0 +1,476 @@
+---
+title: "Extensions"
+description: "Extend MuJoCo with engine plugins for custom sensors, actuators, and passive forces; resource providers for custom asset loading; and legacy physics callbacks."
+---
+
+MuJoCo provides two mechanisms for user-authored extensions: **engine plugins** for inserting logic into the simulation pipeline, and **resource providers** for loading assets from custom sources. Legacy **physics callbacks** remain available for rapid prototyping but are deprecated for production use.
+
+---
+
+## Engine plugins
+
+Engine plugins (introduced in MuJoCo 2.3.0) are the recommended way to extend MuJoCo's capabilities. They overcome the limitations of global callbacks by being:
+
+- **Thread-safe** — plugin instances are thread-local, so parallel sampling works correctly.
+- **Stateful and serializable** — plugin state is part of `mjData` and is preserved across copy/save/restore.
+- **Interoperable** — multiple plugins coexist without interference.
+
+### Plugin vs. plugin instance
+
+| Concept | What it is |
+|---------|-----------|
+| **Plugin** (`mjpPlugin`) | A stateless bundle of function pointers and metadata, loaded once into a global table. Analogous to a class definition. |
+| **Plugin instance** | A model element (`mjOBJ_PLUGIN`) holding runtime state. Multiple instances of the same plugin can exist, each with its own configuration and state. |
+
+---
+
+## Plugin capabilities
+
+The `capabilityflags` field of `mjpPlugin` is a bitfield of `mjtPluginCapabilityBit` values. A single plugin can support multiple capabilities:
+
+| Capability | Flag | Description |
+|------------|------|-------------|
+| Actuator | `mjPLUGIN_ACTUATOR` | Custom force output and/or activation dynamics |
+| Sensor | `mjPLUGIN_SENSOR` | Custom sensor output values |
+| Passive force | `mjPLUGIN_PASSIVE` | Additional passive forces applied to DOFs |
+| Signed distance field | `mjPLUGIN_SDF` | Custom implicit geometry for collision |
+
+---
+
+## Registering a plugin
+
+### Minimal plugin structure
+
+```c C
+#include <mujoco/mujoco.h>
+
+// Forward declarations of plugin callbacks
+static int  my_init(const mjModel* m, mjData* d, int plugin_id);
+static void my_destroy(mjData* d, int plugin_id);
+static void my_compute(const mjModel* m, mjData* d,
+                        int plugin_id, int capability_bit);
+static int  my_nstate(const mjModel* m, int plugin_id);
+
+static const mjpPlugin plugin = {
+    .name             = "myorg.mypackage.my_plugin",
+    .capabilityflags  = mjPLUGIN_SENSOR,
+    .nattribute       = 0,
+    .attributes       = NULL,
+    .nstate           = my_nstate,
+    .init             = my_init,
+    .destroy          = my_destroy,
+    .compute          = my_compute,
+    .reset            = NULL,   // optional: called on mj_resetData
+    .visualize        = NULL,   // optional: called during abstract visualization
+    .advance          = NULL,   // optional: called after act integration
+};
+
+// Call this once before loading any model that uses the plugin
+void register_my_plugin(void) {
+    mjp_registerPlugin(&plugin);
+}
+```
+
+### Auto-registration in a shared library
+
+For plugins distributed as dynamic libraries, use the `mjPLUGIN_LIB_INIT` macro so the plugin registers itself when the library is loaded:
+
+```c C
+mjPLUGIN_LIB_INIT {
+    mjp_registerPlugin(&plugin);
+}
+```
+
+This expands to `__attribute__((constructor))` on GCC/Clang and the `DllMain` entry point on MSVC.
+
+### Loading plugin libraries at runtime
+
+```c C
+// Load a specific plugin library
+mj_loadPluginLibrary("/path/to/libmyplugin.so");
+
+// Scan a directory and load all MuJoCo plugin libraries found there
+mj_loadAllPluginLibraries("/path/to/plugins/", NULL, 0);
+```
+
+---
+
+## Plugin state: stateful vs. stateless operation
+
+### Plugin state (serializable floating-point values)
+
+Time-dependent state that must evolve with the simulation — for example, temperature in a thermally-coupled actuator — is stored in `mjData.plugin_state`. MuJoCo allocates and serializes these values automatically.
+
+```c C
+static int my_nstate(const mjModel* m, int plugin_id) {
+    // Declare 2 floating-point state variables per instance
+    return 2;
+}
+```
+
+Access in callbacks via:
+
+```c C
+mjtNum* state = d->plugin_state + m->plugin_stateadr[plugin_id];
+state[0] = /* temperature */;
+state[1] = /* pressure */;
+```
+
+### Plugin data (opaque memoized payload)
+
+Non-serializable data — such as pre-loaded neural network weights — is stored in `mjData.plugin_data` as an arbitrary pointer allocated in `init` and freed in `destroy`:
+
+```c C
+typedef struct {
+    double* weights;
+    int     n_weights;
+} MyNetworkData;
+
+static int my_init(const mjModel* m, mjData* d, int plugin_id) {
+    MyNetworkData* net = (MyNetworkData*)mju_malloc(sizeof(MyNetworkData));
+    net->n_weights = 1000;
+    net->weights   = (double*)mju_malloc(net->n_weights * sizeof(double));
+    // ... load weights from config attributes ...
+    d->plugin_data[plugin_id] = (uintptr_t)net;
+    return 0;  // success
+}
+
+static void my_destroy(mjData* d, int plugin_id) {
+    MyNetworkData* net = (MyNetworkData*)d->plugin_data[plugin_id];
+    mju_free(net->weights);
+    mju_free(net);
+    d->plugin_data[plugin_id] = 0;
+}
+```
+
+When `mj_copyData` is called, MuJoCo copies `plugin_state` automatically but calls the `copy` callback for `plugin_data`:
+
+```c C
+static void my_copy(const mjModel* m, mjData* dst, const mjData* src, int plugin_id) {
+    // Re-initialize plugin_data for the new mjData from config + plugin_state
+    my_init(m, dst, plugin_id);
+}
+```
+
+---
+
+## Custom sensor plugins
+
+A sensor plugin computes values written into `mjData.sensordata`. The `compute` callback is called once per evaluation stage.
+
+```c C
+// Sensor compute callback
+static void my_sensor_compute(const mjModel* m, mjData* d,
+                               int plugin_id, int capability_bit) {
+    if (!(capability_bit & mjPLUGIN_SENSOR))
+        return;
+
+    // Find the index of this plugin instance's sensor output
+    int sensor_id = /* retrieved from model at init time */;
+    int adr = m->sensor_adr[sensor_id];
+
+    // Write 3 output values (must match sensor.dim in MJCF)
+    mjtNum* state = d->plugin_state + m->plugin_stateadr[plugin_id];
+    d->sensordata[adr + 0] = state[0];
+    d->sensordata[adr + 1] = state[1];
+    d->sensordata[adr + 2] = state[2];
+}
+```
+
+Declare the sensor in MJCF:
+
+```xml XML
+<mujoco>
+  <extension>
+    <plugin plugin="myorg.mypackage.my_plugin"/>
+  </extension>
+  <sensor>
+    <!-- dim must match what your compute function writes -->
+    <plugin name="my_sensor" plugin="myorg.mypackage.my_plugin" dim="3"/>
+  </sensor>
+</mujoco>
+```
+
+### Implicit vs. explicit instances
+
+When a single MJCF element references the plugin, an instance is created implicitly. When multiple elements share computation via one instance, declare it explicitly:
+
+```xml XML
+<extension>
+  <plugin plugin="myorg.mypackage.actuator_sensor_plugin">
+    <instance name="motor_0">
+      <config key="resistance" value="1.5"/>
+      <config key="inductance" value="0.01"/>
+    </instance>
+  </plugin>
+</extension>
+<sensor>
+  <plugin name="temperature" instance="motor_0"/>
+</sensor>
+<actuator>
+  <plugin name="drive"       instance="motor_0"/>
+</actuator>
+```
+
+---
+
+## Custom actuator plugins
+
+Actuator plugins can use either `mjData.act` (MuJoCo-managed, integrated automatically) or `mjData.plugin_state` for their internal state.
+
+```c C
+static const mjpPlugin actuator_plugin = {
+    .name            = "myorg.mypackage.pid_actuator",
+    .capabilityflags = mjPLUGIN_ACTUATOR,
+    .nstate          = pid_nstate,   // returns 2: integral + derivative state
+    .init            = pid_init,
+    .destroy         = pid_destroy,
+    .compute         = pid_compute,
+    .advance         = pid_advance,  // called after act integration
+};
+
+static void pid_compute(const mjModel* m, mjData* d,
+                         int plugin_id, int capability_bit) {
+    if (!(capability_bit & mjPLUGIN_ACTUATOR))
+        return;
+
+    int act_id = /* actuator index */;
+    mjtNum* state = d->plugin_state + m->plugin_stateadr[plugin_id];
+
+    // PID terms
+    mjtNum error    = d->actuator_length[act_id] - d->ctrl[act_id];
+    mjtNum integral = state[0] + error * m->opt.timestep;
+    mjtNum deriv    = (error - state[1]) / m->opt.timestep;
+    state[0] = integral;
+    state[1] = error;
+
+    mjtNum Kp = 100.0, Ki = 10.0, Kd = 5.0;
+    d->actuator_force[act_id] = -(Kp * error + Ki * integral + Kd * deriv);
+}
+```
+
+### Using `mjData.act` for actuator state
+
+If you implement the `advance` callback and set `act_dot`, MuJoCo integrates the activation between time steps automatically. This makes finite-differencing functions like `mjd_transitionFD` work correctly:
+
+```c C
+// In the compute callback: write act_dot instead of state directly
+d->act_dot[act_adr] = (ctrl - d->act[act_adr]) / tau;   // first-order filter
+
+// In the advance callback (called after integration):
+// override act[act_adr] if needed
+```
+
+---
+
+## Signed distance field (SDF) plugins
+
+SDF plugins define custom implicit geometry for collision:
+
+```c C
+static const mjpPlugin sdf_plugin = {
+    .name            = "myorg.mypackage.superquadric",
+    .capabilityflags = mjPLUGIN_SDF,
+    .sdf_distance    = sq_distance,
+    .sdf_staticdistance = sq_static_distance,  // called at compile time for mesh gen
+    .sdf_gradient    = sq_gradient,
+    .sdf_aabb        = sq_aabb,
+};
+```
+
+The collision algorithm minimizes `A(x) + B(x) + |max(A(x), B(x))|` between two SDF geoms using gradient descent with multiple starting points (configurable via `option/sdf_initpoints` and `option/sdf_iterations`).
+
+---
+
+## Resource providers
+
+Resource providers let MuJoCo load assets (XML files, meshes, textures) from sources other than the OS filesystem — for example from a database, network, or embedded data URIs.
+
+### How providers are matched
+
+A resource named `{prefix}:{rest}` is routed to the provider whose `prefix` field matches `prefix` (case-insensitive). For example, `http://cdn.example.com/robot.obj` matches a provider with prefix `http`.
+
+### Implementing a provider
+
+```c C
+// 1. Validate and prepare the resource
+int my_open(mjResource* resource) {
+    if (!validate_my_scheme(resource->name))
+        return 0;  // failure
+    resource->data = fetch_metadata(resource->name);  // store in data field
+    return 1;      // success
+}
+
+// 2. Point buffer at the raw bytes and return byte count
+int my_read(mjResource* resource, const void** buffer) {
+    *buffer = get_bytes(resource->data);
+    return get_byte_count(resource->data);
+    // return -1 on failure
+}
+
+// 3. Free any data allocated in open
+void my_close(mjResource* resource) {
+    free_metadata(resource->data);
+}
+
+// Optional: extract the directory portion of the resource name
+void my_getdir(mjResource* resource, const char** dir, int* ndir) {
+    *dir  = resource->name;
+    *ndir = last_slash_index(resource->name) + 1;
+}
+```
+
+### Registering a provider
+
+```c C
+mjpResourceProvider provider = {
+    .prefix = "myscheme",
+    .open   = my_open,
+    .read   = my_read,
+    .close  = my_close,
+    .getdir = my_getdir,     // optional
+    .modified = NULL,        // optional
+};
+
+if (!mjp_registerResourceProvider(&provider)) {
+    fprintf(stderr, "Failed to register resource provider\n");
+}
+```
+
+### Data URI provider example
+
+A complete example loading assets from base64-encoded data URIs embedded in the MJCF:
+
+```c C
+int data_open(mjResource* resource) {
+    if (!is_valid_data_uri(resource->name))
+        return 0;
+    resource->data = mju_malloc(get_data_uri_size(resource->name));
+    decode_data_uri(resource->name, resource->data);
+    return 1;
+}
+
+int data_read(mjResource* resource, const void** buffer) {
+    *buffer = resource->data;
+    return get_data_uri_size(resource->name);
+}
+
+void data_close(mjResource* resource) {
+    mju_free(resource->data);
+}
+
+mjpResourceProvider data_provider = {
+    .prefix = "data",
+    .open   = data_open,
+    .read   = data_read,
+    .close  = data_close,
+};
+mjp_registerResourceProvider(&data_provider);
+```
+
+Use embedded data URIs in MJCF:
+
+```xml XML
+<asset>
+  <mesh content-type="model/obj"
+        file="data:model/obj;base64,I215IG9iamVjdA0KdiAxIDAgMA=="/>
+</asset>
+```
+
+---
+
+## Legacy physics callbacks
+
+Global function-pointer callbacks are still available and useful for rapid prototyping or Python-side logic. They are deprecated as a general extension mechanism in favor of plugins.
+
+<Warning>
+  Callbacks are not thread-safe. Do not use them in multi-threaded sampling code unless they are pure functions with no side effects.
+</Warning>
+
+### Available callbacks
+
+| Callback pointer | Signature | When called |
+|-----------------|-----------|-------------|
+| `mjcb_control` | `(const mjModel*, mjData*)` | After velocity stage, before actuation |
+| `mjcb_sensor` | `(const mjModel*, mjData*, int stage)` | At each sensor evaluation stage |
+| `mjcb_contactfilter` | `(const mjModel*, mjData*, int g1, int g2) → int` | Per candidate geom pair during collision |
+| `mjcb_act_dyn` | `(const mjModel*, mjData*, int id) → mjtNum` | Custom activation dynamics |
+| `mjcb_act_gain` | `(const mjModel*, mjData*, int id) → mjtNum` | Custom actuator gain |
+| `mjcb_act_bias` | `(const mjModel*, mjData*, int id) → mjtNum` | Custom actuator bias |
+| `mjcb_time` | `() → mjtNum` | Timer (required to enable profiling) |
+
+### Control callback
+
+```c C
+// Velocity damping
+void mycontrol(const mjModel* m, mjData* d) {
+    for (int i = 0; i < m->nu && i < m->nv; i++)
+        d->ctrl[i] = -0.1 * d->qvel[i];
+}
+
+mjcb_control = mycontrol;
+```
+
+### Sensor callback
+
+```c C
+void mysensor(const mjModel* m, mjData* d, int stage) {
+    if (stage == mjSTAGE_ACC) {
+        // Write to user-defined sensor slots
+        d->sensordata[0] = my_force_sensor(m, d);
+    }
+}
+
+mjcb_sensor = mysensor;
+```
+
+### Contact filter callback
+
+```c C
+// Return 1 to suppress contact between geom1 and geom2
+int myfilter(const mjModel* m, mjData* d, int geom1, int geom2) {
+    return (geom1 == 5 || geom2 == 5) ? 1 : 0;
+}
+
+mjcb_contactfilter = myfilter;
+```
+
+### Python callbacks
+
+In the Python bindings, callbacks are set as Python callables:
+
+```python Python
+import mujoco
+
+model = mujoco.MjModel.from_xml_path("mymodel.xml")
+data  = mujoco.MjData(model)
+
+def my_control(m, d):
+    # Proportional controller on all joints
+    d.ctrl[:] = -50.0 * d.qpos[:m.nu]
+
+with mujoco.callback_context.control(my_control):
+    for _ in range(1000):
+        mujoco.mj_step(model, data)
+```
+
+---
+
+## First-party plugin examples
+
+The MuJoCo repository ships several first-party plugins:
+
+<CardGroup cols={2}>
+  <Card title="PID actuator" icon="sliders" href="https://github.com/google-deepmind/mujoco/tree/main/plugin/actuator">
+    A PID controller actuator plugin with configurable gains.
+  </Card>
+  <Card title="Elasticity (cables & shells)" icon="wave-square" href="https://github.com/google-deepmind/mujoco/tree/main/plugin/elasticity">
+    Passive force plugins for 1D elastic cables and 2D thin elastic shells based on continuum mechanics.
+  </Card>
+  <Card title="Touch grid sensor" icon="grid" href="https://github.com/google-deepmind/mujoco/tree/main/plugin/sensor">
+    A 2D tactile grid sensor that distributes contact force readings across a configurable grid.
+  </Card>
+  <Card title="SDF shapes" icon="cube" href="https://github.com/google-deepmind/mujoco/tree/main/plugin/sdf">
+    Implicit geometry (torus, superquadric, gear, etc.) defined via signed distance functions.
+  </Card>
+</CardGroup>

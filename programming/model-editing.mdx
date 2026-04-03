@@ -1,0 +1,439 @@
+---
+title: "Model Editing"
+description: "Create and modify MuJoCo models programmatically using mjSpec — add bodies, joints, geoms, actuators, and sensors, then compile to mjModel."
+---
+
+As of MuJoCo 3.2.0, models can be created and modified entirely in code using the `mjSpec` struct and its associated API. This approach breaks the traditional parse-then-compile workflow into a fully editable intermediate representation that maps one-to-one with MJCF.
+
+<Note>
+  The `mjSpec` API is new but feature-complete and recommended for general use. MuJoCo's own MJCF and URDF parsers use it internally. Report any issues on the MuJoCo GitHub.
+</Note>
+
+---
+
+## Overview
+
+The traditional workflow:
+
+1. Write an XML file (MJCF or URDF)
+2. Call `mj_loadXML` → get `mjModel`
+
+The `mjSpec` workflow:
+
+1. Create an empty spec with `mj_makeSpec`, or parse an existing file with `mj_parseXML`
+2. Add, modify, and remove elements programmatically
+3. Call `mj_compile(spec, vfs)` → get `mjModel`
+
+After compilation the spec remains editable. Steps 2 and 3 are fully interchangeable — you can compile, simulate for a while, edit the spec again, and recompile.
+
+---
+
+## Programmatic model creation
+
+### Creating a spec and adding elements
+
+<Tabs>
+  <Tab title="Python">
+    ```python Python
+    import mujoco
+
+    spec = mujoco.MjSpec()
+
+    # Add a free body 1 m above the ground
+    body = spec.worldbody.add_body()
+    body.pos = [0, 0, 1]
+
+    # Attach a box geom
+    geom = body.add_geom()
+    geom.type = mujoco.mjtGeom.mjGEOM_BOX
+    geom.size = [0.1, 0.2, 0.3]
+
+    # Add a free joint so the body can move
+    joint = body.add_joint()
+    joint.type = mujoco.mjtJoint.mjJNT_FREE
+
+    # Compile to mjModel
+    model = spec.compile()
+    data  = mujoco.MjData(model)
+
+    mujoco.mj_step(model, data)
+    print("time:", data.time)
+    ```
+  </Tab>
+  <Tab title="C">
+    ```c C
+    mjSpec* spec = mj_makeSpec();
+
+    // Find the world body and attach a geom
+    mjsBody* world = mjs_findBody(spec, "world");
+    mjsGeom* geom  = mjs_addGeom(world, NULL);
+    geom->type        = mjGEOM_BOX;
+    geom->size[0]     = geom->size[1] = geom->size[2] = 0.5;
+
+    // Compile
+    char err[1000];
+    mjModel* model = mj_compile(spec, NULL);
+    if (!model) {
+        // spec->error contains a description of the compilation error
+        fprintf(stderr, "compile error\n");
+    }
+
+    // Later: free both
+    mj_deleteModel(model);
+    mj_deleteSpec(spec);
+    ```
+  </Tab>
+</Tabs>
+
+### Memory management
+
+Elements are never allocated by the user. They are returned by constructor functions (`mjs_addGeom`, `mjs_addBody`, etc.) and owned by the parent `mjSpec`. Deleting the spec with `mj_deleteSpec` frees all elements recursively. You only manage `mjSpec` pointers directly.
+
+---
+
+## Adding bodies, joints, geoms, and sites
+
+<Tabs>
+  <Tab title="Python">
+    ```python Python
+    import mujoco
+    import numpy as np
+
+    spec = mujoco.MjSpec()
+
+    # Ground plane on the world body
+    ground = spec.worldbody.add_geom()
+    ground.type = mujoco.mjtGeom.mjGEOM_PLANE
+    ground.size = [0, 0, 0.05]
+
+    # Pendulum link
+    link = spec.worldbody.add_body()
+    link.pos = [0, 0, 0.5]
+
+    # Hinge joint (default type is hinge)
+    hinge = link.add_joint()
+    hinge.axis = [0, 1, 0]   # rotate around Y
+    hinge.name = "hinge"
+
+    # Capsule geometry for the link
+    cap = link.add_geom()
+    cap.type = mujoco.mjtGeom.mjGEOM_CAPSULE
+    cap.size = [0.05, 0.2]
+
+    # Sensor site at the tip
+    tip = link.add_site()
+    tip.pos   = [0, 0, 0.4]
+    tip.name  = "tip"
+
+    model = spec.compile()
+    ```
+  </Tab>
+  <Tab title="C">
+    ```c C
+    mjSpec* spec = mj_makeSpec();
+    mjsBody* world = mjs_findBody(spec, "world");
+
+    // Ground plane
+    mjsGeom* ground = mjs_addGeom(world, NULL);
+    ground->type = mjGEOM_PLANE;
+    ground->size[2] = 0.05;
+
+    // Pendulum link body
+    mjsBody* link = mjs_addBody(world, NULL);
+    link->pos[2] = 0.5;
+
+    // Hinge joint
+    mjsJoint* hinge = mjs_addJoint(link, NULL);
+    hinge->axis[1] = 1.0;  // Y axis
+    mjs_setString(hinge->name, "hinge");
+
+    // Capsule geom
+    mjsGeom* cap = mjs_addGeom(link, NULL);
+    cap->type    = mjGEOM_CAPSULE;
+    cap->size[0] = 0.05;
+    cap->size[1] = 0.2;
+
+    // Site at tip
+    mjsSite* tip = mjs_addSite(link, NULL);
+    tip->pos[2] = 0.4;
+    mjs_setString(tip->name, "tip");
+
+    mjModel* model = mj_compile(spec, NULL);
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## Adding actuators, sensors, and tendons
+
+```python Python
+import mujoco
+
+spec = mujoco.MjSpec()
+
+# Build a simple two-joint arm (omitting body/geom setup for brevity)
+body1 = spec.worldbody.add_body()
+body1.pos = [0, 0, 0.5]
+j1 = body1.add_joint()
+j1.name = "joint1"
+
+body2 = body1.add_body()
+body2.pos = [0, 0, 0.4]
+j2 = body2.add_joint()
+j2.name = "joint2"
+
+# Position actuators for each joint
+act1 = spec.add_actuator()
+act1.name        = "act1"
+act1.target_type = mujoco.mjtObj.mjOBJ_JOINT
+act1.target      = "joint1"
+act1.gainprm     = [100, 0, 0]
+act1.biasprm     = [0, -100, -10]
+act1.biastype    = mujoco.mjtBias.mjBIAS_AFFINE
+
+# Joint-angle sensor
+sens = spec.add_sensor()
+sens.type    = mujoco.mjtSensor.mjSENS_JOINTPOS
+sens.name    = "pos_j1"
+sens.objname = "joint1"
+
+# Spatial tendon connecting a site on body2 to world
+ten = spec.add_tendon()
+ten.name = "mytendon"
+ten.stiffness = 50.0
+ten.damping   = 2.0
+
+model = spec.compile()
+print("nq:", model.nq, "nu:", model.nu, "nsensor:", model.nsensor)
+```
+
+---
+
+## Compiling a spec to mjModel
+
+```python Python
+import mujoco
+
+spec = mujoco.MjSpec()
+spec.option.timestep = 0.002
+spec.option.gravity  = [0, 0, -9.81]
+
+body = spec.worldbody.add_body()
+body.pos = [0, 0, 1]
+body.add_joint().type = mujoco.mjtJoint.mjJNT_FREE
+body.add_geom().type  = mujoco.mjtGeom.mjGEOM_SPHERE
+
+# First compilation
+model = spec.compile()
+data  = mujoco.MjData(model)
+print("compile 1 — nq:", model.nq)
+
+# Edit the spec and recompile (spec remains valid after compile)
+body2 = spec.worldbody.add_body()
+body2.pos = [0.5, 0, 1]
+body2.add_joint().type = mujoco.mjtJoint.mjJNT_FREE
+body2.add_geom().type  = mujoco.mjtGeom.mjGEOM_BOX
+
+model2 = spec.compile()
+print("compile 2 — nq:", model2.nq)
+```
+
+```c C
+mjSpec* spec  = mj_makeSpec();
+spec->opt.timestep = 0.002;
+
+// ... add elements ...
+
+// Compile to mjModel (pass vfs if you have virtual file assets)
+mjModel* model = mj_compile(spec, NULL);
+if (!model) {
+    // mjs_getError(spec) returns the error string in C
+    return -1;
+}
+mjData* data = mj_makeData(model);
+```
+
+### In-place recompilation during simulation
+
+`mj_recompile` updates an existing `mjModel`/`mjData` pair without losing the simulation state — bodies can be added or removed while the simulation is running:
+
+```python Python
+import mujoco
+
+spec  = mujoco.MjSpec()
+model = spec.compile()
+data  = mujoco.MjData(model)
+
+mujoco.mj_step(model, data)
+print("time before:", data.time)
+
+# Add a new body at runtime
+new_body = spec.worldbody.add_body()
+new_body.pos = [1, 0, 0.5]
+new_body.add_joint().type = mujoco.mjtJoint.mjJNT_FREE
+new_body.add_geom().type  = mujoco.mjtGeom.mjGEOM_SPHERE
+
+# Recompile in-place — simulation time is preserved
+mujoco.mj_recompile(spec, None, model, data)
+print("time after:", data.time, "| nq:", model.nq)
+```
+
+---
+
+## Loading, modifying, and re-compiling models
+
+You can parse an existing XML file into a spec, modify it, and recompile:
+
+<CodeGroup>
+```python Python
+import mujoco
+
+# Parse existing MJCF into a spec
+spec = mujoco.MjSpec.from_file("humanoid.xml")
+
+# Change timestep
+spec.option.timestep = 0.001
+
+# Find and modify a body
+torso = spec.find_body("torso")
+if torso:
+    torso.pos[2] += 0.05   # raise torso slightly
+
+# Add a new sensor
+imu = spec.add_sensor()
+imu.type    = mujoco.mjtSensor.mjSENS_ACCELEROMETER
+imu.name    = "torso_accel"
+imu.objname = "torso"  # must be a site name; adjust as needed
+
+# Recompile
+model = spec.compile()
+```
+
+```c C
+// Parse XML into spec
+char err[1000];
+mjSpec* spec = mj_parseXML("humanoid.xml", NULL, err, sizeof(err));
+if (!spec) {
+    fprintf(stderr, "%s\n", err);
+    return -1;
+}
+
+// Modify timestep
+spec->opt.timestep = 0.001;
+
+// Compile modified spec
+mjModel* model = mj_compile(spec, NULL);
+mjData*  data  = mj_makeData(model);
+
+// Clean up
+mj_deleteData(data);
+mj_deleteModel(model);
+mj_deleteSpec(spec);
+```
+</CodeGroup>
+
+---
+
+## Attaching model subtrees
+
+A key capability of `mjSpec` is attaching subtrees from one spec into another. This powers MJCF's `<attach>` and `<replicate>` meta-elements:
+
+```python Python
+import mujoco
+
+parent = mujoco.MjSpec()
+child  = mujoco.MjSpec.from_file("hand.xml")
+
+# Attach the child's worldbody to a frame in the parent
+frame = parent.worldbody.add_frame()
+frame.pos = [0.5, 0, 1.2]
+
+# Attach with name prefix and suffix to avoid name collisions
+child_body = child.worldbody
+parent.attach(child_body, frame, prefix="hand_", suffix="_r")
+
+model = parent.compile()
+```
+
+```c C
+mjSpec* parent = mj_makeSpec();
+mjSpec* child  = mj_parseXML("hand.xml", NULL, err, sizeof(err));
+
+mjsElement* frame = mjs_addFrame(mjs_findBody(parent, "world"), NULL)->element;
+mjsElement* body  = mjs_addBody(mjs_findBody(child, "world"), NULL)->element;
+
+// Attach child body to parent frame with prefix/suffix for unique names
+mjsBody* attached = mjs_asBody(mjs_attach(frame, body, "hand_", "_r"));
+
+mjModel* model = mj_compile(parent, NULL);
+```
+
+<Note>
+  By default, attachment is by reference (shallow copy): changes to the child spec will also affect the parent. Call `mjs_setDeepCopy(spec, true)` before attaching to get an independent copy.
+</Note>
+
+---
+
+## Default classes
+
+Default classes initialize elements when they are constructed. Unlike XML, defaults must be passed explicitly to element constructors:
+
+```c C
+mjSpec* spec = mj_makeSpec();
+mjsDefault* main = mjs_getSpecDefault(spec);
+
+// Set a default geom type for all geoms that use this default class
+main->geom.type = mjGEOM_CAPSULE;
+
+// This geom is initialized from `main`
+mjsGeom* geom = mjs_addGeom(mjs_findBody(spec, "world"), main);
+// geom->type is already mjGEOM_CAPSULE
+```
+
+<Warning>
+  Changing a default class after elements have been initialized from it does not retroactively update those elements. Defaults are applied at construction time only.
+</Warning>
+
+---
+
+## Saving models
+
+<Tabs>
+  <Tab title="Save to XML">
+    The spec must be compiled before saving. The output XML respects any default classes defined in the spec.
+
+    ```python Python
+    model = spec.compile()
+    spec.to_file("output.xml")          # save spec to XML
+    ```
+
+    ```c C
+    mjModel* model = mj_compile(spec, NULL);
+    char err[1000];
+    mj_saveXML(spec, "output.xml", err, sizeof(err));
+    ```
+  </Tab>
+  <Tab title="Save to binary MJB">
+    Binary MJB files embed all compiled data and load faster than XML. They do not require a spec:
+
+    ```c C
+    // Save compiled model to binary
+    mj_saveModel(model, "output.mjb", NULL, 0);
+
+    // Save to in-memory buffer
+    int nbytes = mj_saveModel(model, NULL, buf, buf_size);
+    ```
+  </Tab>
+  <Tab title="Copy runtime changes back">
+    If you modified `mjModel` fields at runtime and want to reflect those changes in the spec:
+
+    ```c C
+    // Copy all real-valued mjModel parameters back to the associated spec
+    mj_copyBack(spec, model);
+
+    // Then save the updated spec
+    mj_saveXML(spec, "updated.xml", err, sizeof(err));
+    ```
+  </Tab>
+</Tabs>

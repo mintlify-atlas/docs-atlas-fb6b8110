@@ -1,0 +1,185 @@
+---
+title: "Unity plug-in"
+description: "Use MuJoCo as the physics engine inside Unity, with MJCF import, C# bindings, and full access to the MuJoCo runtime API."
+---
+
+The MuJoCo [Unity plug-in](https://github.com/google-deepmind/mujoco/tree/main/unity) lets the Unity Editor and runtime use MuJoCo as its physics engine. You can import MJCF model files, edit them in the Editor, and simulate them at runtime — while Unity handles assets, game logic, and rendering.
+
+The plug-in provides a one-to-one mapping between MJCF elements and Unity components. Each component corresponds to an MJCF element (`MjBody`, `MjGeom`, `MjJoint`, etc.), and the plugin compiles the scene into a full MuJoCo model at runtime.
+
+<Note>
+  An example project with introductory tutorials is available as a [standalone repository](https://github.com/Balint-H/mj-unity-tutorial).
+</Note>
+
+---
+
+## Installation
+
+<Steps>
+  <Step title="Clone the MuJoCo repository">
+    Check out the version tag that matches your MuJoCo binary release. Using `main` directly may be incompatible with the latest release binary.
+
+    ```bash
+    git clone https://github.com/google-deepmind/mujoco.git
+    cd mujoco
+    git checkout 3.7.0   # replace with your target version
+    ```
+  </Step>
+  <Step title="Add the package to Unity">
+    In the Unity Editor, open **Window → Package Manager**, click **+**, and select **Add package from disk**. Navigate to the `unity/` directory of the cloned repository and select `package.json`.
+
+    On Unity 2020.2 and later, the Package Manager will automatically find and copy the native MuJoCo library into the package directory.
+  </Step>
+  <Step title="Install the native library (if not auto-detected)">
+    Download the platform archive from the [MuJoCo releases page](https://github.com/google-deepmind/mujoco/releases) and copy the native library manually:
+
+    <Tabs>
+      <Tab title="macOS">
+        Run the MuJoCo app at least once to register it as a trusted binary, then copy:
+
+        ```
+        /Applications/MuJoCo.app/Contents/Frameworks/mujoco.framework/
+          Versions/Current/libmujoco.3.7.0.dylib
+        ```
+
+        Rename the copy to `mujoco.dylib` and place it in the package directory.
+      </Tab>
+      <Tab title="Linux">
+        Extract the archive to `~/.mujoco`, then copy:
+
+        ```
+        ~/.mujoco/mujoco-3.7.0/lib/libmujoco.so.3.7.0
+        ```
+
+        Rename the copy to `libmujoco.so`.
+      </Tab>
+      <Tab title="Windows">
+        Extract the archive to a `MuJoCo` directory in your user folder, then copy:
+
+        ```
+        MuJoCo\bin\mujoco.dll
+        ```
+      </Tab>
+    </Tabs>
+
+    The library can also be placed anywhere under your project's `Assets/` directory.
+  </Step>
+</Steps>
+
+---
+
+## Importing an MJCF model
+
+To import a model from an MJCF file into a Unity scene:
+
+1. In the Unity Editor, go to **Assets → Import MuJoCo Scene**.
+2. Select your `.xml` MJCF file.
+
+The importer validates the file through MuJoCo's compiler, resolves `<include>` elements, and imports all referenced assets (meshes, textures, materials) into Unity's Asset Manager. Each MJCF element becomes a corresponding Unity component in the scene hierarchy.
+
+<Note>
+  Unity has no equivalent to MJCF's cascading `<default>` clauses. Imported components reflect the final state of each element after all defaults have been applied — the original class structure is discarded.
+</Note>
+
+---
+
+## Running the simulation
+
+When you press **Play** in the Unity Editor (or at application start), the plug-in automatically:
+
+1. Scans the GameObject hierarchy for MuJoCo components.
+2. Generates an MJCF description from the scene hierarchy.
+3. Compiles it into `mjModel` and `mjData` via MuJoCo's compiler.
+4. Binds each component to its runtime index in `mjData`.
+
+During each fixed update, `MjScene.FixedUpdate()` calls `mj_step` and synchronizes all Unity transforms from the updated `mjData`.
+
+```csharp
+// MjScene is added automatically at play time if any MuJoCo components exist.
+// You can also trigger scene creation explicitly after initialization:
+MjScene.Instance.CreateScene();
+```
+
+Gravity is read from Unity's physics settings, and the simulation timestep is taken from **Time Manager → Fixed Timestep**.
+
+### Context menus
+
+Right-clicking components in the Inspector provides shortcuts:
+
+- **MjGeom → Add mesh renderer**: Adds a `MeshRenderer` and a `MjMeshFilter` that generates a procedural mesh matching the geom shape.
+- **MjGeom → Convert to free object**: Wraps a world geom in a new `MjBody` parent with a `MjFreeJoint` sibling, making it a free-floating rigid body.
+- **Unity Collider → Add a matching MuJoCo geom**: Creates an `MjGeom` component that mirrors the shape of an existing Unity collider.
+
+### Mouse spring
+
+When a GameObject with an `MjBody` component is selected in the Scene view, you can apply spring forces toward the mouse cursor using **Ctrl + left drag**. Hold **Shift** to switch the projection plane from camera-XY to world XZ.
+
+---
+
+## C# bindings
+
+The plug-in exposes the full MuJoCo C API through C# bindings. All `mjModel` and `mjData` fields are accessible at runtime via `MjScene.Instance.Model` and `MjScene.Instance.Data`.
+
+```csharp
+using Mujoco;
+using UnityEngine;
+
+public class ReadSensor : MonoBehaviour
+{
+    void FixedUpdate()
+    {
+        MjScene scene = MjScene.Instance;
+        if (scene == null) return;
+
+        // Read the first sensor value from mjData
+        double sensorReading = scene.Data.sensordata[0];
+        Debug.Log($"Sensor: {sensorReading}");
+
+        // Apply a control signal to the first actuator
+        scene.Data.ctrl[0] = 1.0;
+    }
+}
+```
+
+Global simulation options (corresponding to the MJCF `<option>` and `<size>` elements) are exposed through the **Global Settings** component, which is the only MuJoCo component that is not a one-to-one MJCF element mapping.
+
+---
+
+## Design notes
+
+<AccordionGroup>
+  <Accordion title="Coordinate frame conversion">
+    Unity uses a left-handed coordinate frame with Y as the vertical axis, while MuJoCo uses a right-handed frame with Z as the vertical axis. The plug-in performs the necessary swizzling automatically when reading Unity transforms.
+  </Accordion>
+  <Accordion title="One component per GameObject">
+    Each GameObject must have at most one MuJoCo component. The layout of components in the GameObject hierarchy determines the resulting MuJoCo model's kinematic tree structure.
+  </Accordion>
+  <Accordion title="Runtime field changes">
+    Changing a component's field values at runtime does not immediately affect physics. Changes take effect at the next scene recreation (triggered by `MjScene.CreateScene()`). Scene recreation preserves joint positions and velocities across the reset.
+  </Accordion>
+  <Accordion title="No trigger colliders">
+    The plug-in does not support collision detection without physical contact forces (Unity "trigger" colliders). To detect contact events, add a `touch` sensor to the relevant body and read its `SensorReading` value (which reports normal force magnitude).
+  </Accordion>
+  <Accordion title="Dynamic scene editing">
+    Adding or removing MuJoCo components causes a full scene recreation, which can be expensive for large models. MuJoCo's `mjSpec` API for dynamic scene editing is not yet exposed through the Unity plug-in.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Links
+
+<CardGroup cols={2}>
+  <Card title="Plug-in source code" icon="github" href="https://github.com/google-deepmind/mujoco/tree/main/unity">
+    C# bindings and Unity components in the MuJoCo repository.
+  </Card>
+  <Card title="Tutorial project" icon="graduation-cap" href="https://github.com/Balint-H/mj-unity-tutorial">
+    Standalone Unity project with step-by-step integration tutorials.
+  </Card>
+  <Card title="MuJoCo releases" icon="download" href="https://github.com/google-deepmind/mujoco/releases">
+    Platform-specific binary archives containing the native library.
+  </Card>
+  <Card title="MJCF XML reference" icon="file-code" href="/api/xml-reference">
+    Full reference for MJCF model elements and attributes.
+  </Card>
+</CardGroup>

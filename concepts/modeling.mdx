@@ -1,0 +1,273 @@
+---
+title: "Modeling"
+description: "MJCF format, kinematic trees, geom types, assets, stand-alone elements, and loading models in MuJoCo."
+---
+
+MuJoCo can load XML model files in its native **MJCF** format as well as the more limited **URDF** format. MJCF is designed to expose all of MuJoCo's computational capabilities while remaining human-readable and easy to experiment with.
+
+## MJCF format
+
+MJCF is an XML-based modeling language. Its key design principles are:
+
+- **Human-readable and editable** — minimal required attributes; most have sensible defaults.
+- **CSS-like default settings** — an extensive `<default>` mechanism inspired by Cascading Style Sheets (CSS) allows a change in one place to propagate throughout the model.
+- **Compiler-backed** — MJCF has a built-in compiler that performs extensive error checking, semantic validation, and automatic inference of unspecified quantities (masses, inertias, body positions).
+
+One can think of MJCF as a hybrid between a modeling format and a programming language. Compile-time computations — such as inferring inertial properties from geom geometry, computing tendon resting lengths, or expanding composite flexible object macros — are invoked automatically depending on how the model is structured.
+
+### Default settings
+
+The `<default>` mechanism allows attribute values to be set once and inherited by all elements of the relevant type. Defaults can be nested, and each child class inherits from its parent:
+
+```xml
+<mujoco>
+  <default class="main">
+    <geom rgba="1 0 0 1"/>
+    <default class="sub">
+      <geom rgba="0 1 0 1"/>
+    </default>
+  </default>
+
+  <worldbody>
+    <geom type="box"/>
+    <body childclass="sub">
+      <geom type="ellipsoid"/>
+      <geom type="sphere" rgba="0 0 1 1"/>
+      <geom type="cylinder" class="main"/>
+    </body>
+  </worldbody>
+</mujoco>
+```
+
+The resulting rgba values are:
+
+| Geom type | Effective rgba |
+|-----------|---------------|
+| box | 1 0 0 1 (from class "main") |
+| ellipsoid | 0 1 0 1 (from childclass "sub") |
+| sphere | 0 0 1 1 (explicit override) |
+| cylinder | 1 0 0 1 (explicit class "main") |
+
+## Kinematic tree structure
+
+The main part of an MJCF file is a tree of nested `<body>` elements. The top-level body is the required `<worldbody>`. In contrast with URDF (which creates a flat list of links and joints), MJCF uses XML nesting to express the kinematic hierarchy directly: a child body in XML is a child body in the simulation.
+
+<Note>
+Joints in MJCF **add** degrees of freedom between a body and its parent. If no joint is defined inside a body, the body is welded to its parent. This is the opposite of gaming engines which use over-complete Cartesian coordinates where joints remove DOFs.
+</Note>
+
+### Joint types
+
+| Type | DOF | Description |
+|------|-----|-------------|
+| `hinge` | 1 | Rotation around a specified axis |
+| `slide` | 1 | Translation along a specified axis |
+| `ball` | 3 | Unconstrained rotation; orientation stored as a quaternion |
+| `free` | 6 | Unconstrained translation and rotation; creates floating bodies |
+
+A single body can have multiple joints. This creates composite joints without dummy bodies. For example, two hinge joints in the same body model a universal joint; a `free` joint creates a body floating in space.
+
+### DOFs vs. joints
+
+Joints specify positional information and position-related properties (limits, spring stiffness, reference poses). DOFs specify velocity and force information and velocity-related properties (damping, armature inertia, friction loss). Ball and free joints have multiple DOFs per joint. DOFs are created automatically by the compiler from the joints; users do not specify them directly.
+
+## Geom types
+
+Geoms are 3D shapes rigidly attached to bodies. They are used for collision detection, rendering, and automatic inertia inference. MuJoCo supports the following geom types:
+
+| Type | Description |
+|------|-------------|
+| `plane` | Infinite flat plane; must be attached to the world body |
+| `sphere` | Sphere defined by a radius |
+| `capsule` | Cylinder with hemispherical caps; defined by a line segment and radius |
+| `ellipsoid` | Ellipsoid with three independent semi-axes |
+| `cylinder` | Finite cylinder with flat caps |
+| `box` | Axis-aligned box with three independent half-sizes |
+| `mesh` | Triangulated mesh loaded from OBJ or binary STL; collision uses convex hull |
+| `hfield` | Height field loaded from PNG or binary; for terrain maps |
+
+<Note>
+MuJoCo only supports convex geom-geom collisions. Non-convex objects must be represented as a union of convex geoms attached to the same body. For meshes, collision detection uses the convex hull computed at load time.
+</Note>
+
+## Assets
+
+Assets are not model elements themselves — they are referenced by model elements to change their properties. Every asset has a name (inferred from the file name when applicable). One asset can be referenced by multiple elements.
+
+**Mesh** — Triangulated meshes loaded from OBJ files or binary STL. The mesh can be used to infer body inertia by treating it as a union of triangular pyramids. Meshes have no color; color is determined by the referencing geom's material.
+
+**Skin** — Deformable meshes whose vertices are attached to bodies (bones). Each vertex can belong to multiple bones, producing smooth deformations. Skins are purely visual and do not affect physics.
+
+**Height field** — A rectangular grid of elevation data loaded from PNG (converted to grayscale) or a custom binary format. The spatial extent is set by the referencing geom. Only usable on geoms attached to the world body.
+
+**Texture** — Loaded from PNG files or synthesized procedurally. Two mapping types: 2D (for planes and height fields) and cube (for shrink-wrapping around 3D objects and skyboxes). Textures are referenced from materials, not from model elements directly.
+
+**Material** — Controls the appearance of geoms, sites, and tendons: texture mapping, RGBA, specularity, shininess, emission, and reflectivity. If both a material and a local RGBA are specified, the local RGBA takes precedence.
+
+## MJCF examples
+
+### Hello world — a box falling on a plane
+
+This minimal model defines a ground plane, a directional light, and a free-floating box with 6 DOF.
+
+```xml
+<mujoco>
+  <worldbody>
+    <light diffuse=".5 .5 .5" pos="0 0 3" dir="0 0 -1"/>
+    <geom type="plane" size="1 1 0.1" rgba=".9 0 0 1"/>
+    <body pos="0 0 1">
+      <joint type="free"/>
+      <geom type="box" size=".1 .2 .3" rgba="0 .9 0 1"/>
+    </body>
+  </worldbody>
+</mujoco>
+```
+
+When simulated, the box falls under gravity and lands on the plane. Basic passive-dynamics simulation (no rendering) in C:
+
+```c
+#include "mujoco.h"
+#include "stdio.h"
+
+char error[1000];
+mjModel* m;
+mjData* d;
+
+int main(void) {
+  // Load model from file and check for errors
+  m = mj_loadXML("hello.xml", NULL, error, 1000);
+  if (!m) {
+    printf("%s\n", error);
+    return 1;
+  }
+
+  // Make data corresponding to model
+  d = mj_makeData(m);
+
+  // Run simulation for 10 seconds
+  while (d->time < 10)
+    mj_step(m, d);
+
+  // Free model and data
+  mj_deleteData(d);
+  mj_deleteModel(m);
+
+  return 0;
+}
+```
+
+### 7-DOF arm with tendon
+
+This model demonstrates MJCF's expressiveness: a 7-DOF arm holding a string attached to a free-floating cylinder. The arm uses a ball joint at the shoulder and pairs of hinge joints at elbow and wrist.
+
+```xml
+<mujoco model="example">
+  <default>
+    <geom rgba=".8 .6 .4 1"/>
+  </default>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="1 1 1" rgb2=".6 .8 1"
+             width="256" height="256"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 1 1" dir="0 -1 -1" diffuse="1 1 1"/>
+    <body pos="0 0 1">
+      <joint type="ball"/>
+      <geom type="capsule" size="0.06" fromto="0 0 0  0 0 -.4"/>
+      <body pos="0 0 -0.4">
+        <joint axis="0 1 0"/>
+        <joint axis="1 0 0"/>
+        <geom type="capsule" size="0.04" fromto="0 0 0  .3 0 0"/>
+        <body pos=".3 0 0">
+          <joint axis="0 1 0"/>
+          <joint axis="0 0 1"/>
+          <geom pos=".1 0 0" size="0.1 0.08 0.02" type="ellipsoid"/>
+          <site name="end1" pos="0.2 0 0" size="0.01"/>
+        </body>
+      </body>
+    </body>
+
+    <body pos="0.3 0 0.1">
+      <joint type="free"/>
+      <geom size="0.07 0.1" type="cylinder"/>
+      <site name="end2" pos="0 0 0.1" size="0.01"/>
+    </body>
+  </worldbody>
+
+  <tendon>
+    <spatial limited="true" range="0 0.6" width="0.005">
+      <site site="end1"/>
+      <site site="end2"/>
+    </spatial>
+  </tendon>
+</mujoco>
+```
+
+Key observations:
+- Multiple joints in the same body (elbow and wrist) create composite joints without dummy bodies.
+- Capsules are defined by line segments (`fromto`) — only the radius is specified.
+- Inertial properties are inferred from geom shape and uniform density.
+- The `<default>` block applies `rgba=".8 .6 .4 1"` to all geoms.
+- The tendon is spatial, defined by two named sites, with a length limit of 0.6 meters.
+
+## Stand-alone elements
+
+Elements defined outside the kinematic tree because they span or do not belong to individual bodies:
+
+**Tendon** — Fixed tendons are linear combinations of scalar joint positions (useful for modeling mechanical coupling). Spatial tendons follow minimum-path-length strings through via-points and wrapping surfaces; only spheres and cylinders are supported as wrapping geoms. Tendons can be split into branches with pulleys.
+
+**Actuator** — Three independent components: transmission (how it attaches to the system: `joint`, `tendon`, `slider-crank`, `site`, or `body`), activation dynamics (optional internal state for muscles, cylinders, filters), and force generation (maps scalar control to scalar force via affine gain and bias). Common actuator types (`motor`, `position`, `velocity`, `muscle`, `adhesion`) are shortcuts that set these components in a coordinated way.
+
+**Sensor** — Generates simulated data written to `mjData.sensordata`. Available types include touch, IMU, force-torque, joint/tendon position and velocity, actuator position/velocity/force, motion capture markers, magnetometers, and user sensors. Camera sensors (color and depth) are handled separately via off-screen rendering.
+
+**Equality** — Constraints beyond the kinematic tree: `connect` (ball joint outside the tree), `weld` (fully constrain relative pose), `joint` (lock or couple scalar joints via quartic polynomial), `tendon` (constrain tendon length via polynomial), and flex edge constraints.
+
+**Flex** — Deformable 1D (capsule elements), 2D (triangle elements), or 3D (tetrahedral elements) meshes constructed by connecting multiple bodies. Flex elements support collisions, contact forces, and passive shape-preservation constraints.
+
+## Loading, compiling, and saving models
+
+<Tabs>
+  <Tab title="Loading XML">
+    MJCF and URDF files are loaded with `mj_loadXML`. The function parses the XML into a DOM, converts it to an `mjSpec`, and compiles it to `mjModel`. Both the parser and compiler perform extensive error checking.
+
+    ```c
+    char error[1000];
+    mjModel* m = mj_loadXML("model.xml", NULL, error, 1000);
+    if (!m) {
+      printf("Load error: %s\n", error);
+    }
+    mjData* d = mj_makeData(m);
+    ```
+  </Tab>
+  <Tab title="Loading binary MJB">
+    A compiled `mjModel` can be saved to a binary MJB file with `mj_saveModel` and loaded back with `mj_loadModel`. MJB files load faster and are self-contained but are version-specific and cannot be decompiled.
+
+    ```c
+    // Save
+    mj_saveModel(m, "model.mjb", NULL, 0);
+
+    // Load
+    mjModel* m = mj_loadModel("model.mjb", NULL);
+    mjData* d = mj_makeData(m);
+    ```
+  </Tab>
+  <Tab title="Programmatic (mjSpec)">
+    As of MuJoCo 3.2, models can be created and modified programmatically via the `mjSpec` API. An `mjSpec` can be compiled to `mjModel` or saved back to MJCF XML.
+
+    ```c
+    mjSpec* spec = mj_makeSpec();
+    // ... add bodies, geoms, joints, etc. ...
+    mjModel* m = mj_compile(spec, NULL);
+    mj_deleteSpec(spec);
+    mjData* d = mj_makeData(m);
+    ```
+  </Tab>
+</Tabs>
+
+<Tip>
+The compilation process is very fast — typically less than a second for models without large meshes or actuator length ranges that require simulation to compute. This enables an interactive design workflow: edit the XML, reload with Ctrl+L in the `simulate` viewer, and see the changes immediately.
+</Tip>
+
+When saving a compiled model back to MJCF with `mj_saveLastXML`, the XML writer produces a "canonical" MJCF where all coordinates are local and all body positions, orientations, and inertial properties are explicitly specified. The resulting file may differ structurally from the original but compiles to the same model.

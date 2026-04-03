@@ -1,0 +1,371 @@
+---
+title: "MuJoCo XLA (MJX)"
+description: "Run MuJoCo on GPU and TPU via JAX, with support for batched simulation, differentiable physics, and hardware-accelerated rendering."
+---
+
+MuJoCo XLA (MJX) provides a [JAX](https://github.com/jax-ml/jax#readme) API for running MuJoCo on hardware accelerators. MJX exposes two implementations:
+
+<CardGroup cols={2}>
+  <Card title="MJX-JAX" icon="microchip">
+    A pure JAX re-implementation of MuJoCo added in version 3.0.0. Supports automatic differentiation and runs on NVIDIA/AMD GPUs, Apple Silicon, and Google Cloud TPUs.
+  </Card>
+  <Card title="MJX-Warp" icon="bolt">
+    A [NVIDIA Warp](https://nvidia.github.io/warp/)-based implementation added in version 3.3.5. Resolves key performance bottlenecks in MJX-JAX around contacts and constraints. NVIDIA GPUs only.
+  </Card>
+</CardGroup>
+
+MJX is distributed as a separate package `mujoco-mjx` on PyPI, and depends on the main `mujoco` package for model compilation and visualization.
+
+---
+
+## Installation
+
+<Tabs>
+  <Tab title="MJX-JAX (default)">
+    ```bash
+    pip install mujoco-mjx
+    ```
+  </Tab>
+  <Tab title="MJX-Warp (NVIDIA GPU)">
+    ```bash
+    pip install mujoco-mjx[warp]
+    ```
+
+    This installs [MuJoCo Warp](https://mujoco.readthedocs.io/en/stable/mjwarp/index.html) as an additional dependency.
+  </Tab>
+</Tabs>
+
+A copy of the MuJoCo library is included as a transitive dependency and does not need to be installed separately.
+
+---
+
+## Basic usage
+
+The MJX workflow follows three steps: place the model on device, create data on device, then step the simulation.
+
+```python
+import jax
+import jax.numpy as jnp
+import mujoco
+from mujoco import mjx
+
+XML = r"""
+<mujoco>
+  <worldbody>
+    <body>
+      <freejoint/>
+      <geom size=".15" mass="1" type="sphere"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+
+# Compile the model with the standard MuJoCo Python API
+model = mujoco.MjModel.from_xml_string(XML)
+
+# Place the model on device (returns an mjx.Model with JAX arrays)
+mjx_model = mjx.put_model(model)
+
+# Create data on device
+mjx_data = mjx.make_data(mjx_model)
+
+# Step the simulation (not JIT-compiled by default; wrap with jax.jit)
+mjx_data = jax.jit(mjx.step)(mjx_model, mjx_data)
+print(mjx_data.qpos)
+```
+
+<Note>
+  MJX functions are **not** JIT-compiled by default. Wrap them with `jax.jit` (or annotate your own function with `@jax.jit`) for full GPU performance.
+</Note>
+
+---
+
+## Structs: mjx.Model and mjx.Data
+
+Before running MJX functions, MuJoCo structs must be transferred to device:
+
+```python
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+# Transfer existing MjModel and MjData to device
+mjx_model = mjx.put_model(model)
+mjx_data = mjx.put_data(model, data)
+
+# Or create fresh on-device data directly (preferred inside vmap)
+mjx_data = mjx.make_data(mjx_model)
+```
+
+Key differences from `MjModel`/`MjData`:
+
+- Fields are JAX arrays, not NumPy arrays, and live on the accelerator.
+- Some fields present in the C API are absent when the corresponding feature is unsupported.
+- JAX arrays support batch dimensions, enabling vectorized simulation over many environments simultaneously.
+- **Structural** numpy fields (such as `jnt_limited`) control JIT compilation. Changing them forces a recompile. Runtime-varying fields (such as `jnt_range`) are JAX arrays and can change without recompile.
+
+---
+
+## Batched simulation with `jax.vmap`
+
+The primary use case for MJX is running thousands of parallel simulation environments for reinforcement learning. Use `jax.vmap` to vectorize over a batch of initial conditions:
+
+```python
+import jax
+import jax.numpy as jnp
+import mujoco
+from mujoco import mjx
+
+XML = r"""
+<mujoco>
+  <worldbody>
+    <body>
+      <freejoint/>
+      <geom size=".15" mass="1" type="sphere"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+
+model = mujoco.MjModel.from_xml_string(XML)
+mjx_model = mjx.put_model(model)
+
+@jax.vmap
+def batched_step(vel):
+    mjx_data = mjx.make_data(mjx_model)
+    qvel = mjx_data.qvel.at[0].set(vel)
+    mjx_data = mjx_data.replace(qvel=qvel)
+    mjx_data = mjx.step(mjx_model, mjx_data)
+    return mjx_data.qpos
+
+# Throw a ball at 100 different initial velocities in parallel
+velocities = jax.numpy.linspace(-1, 1, 100)
+positions = jax.jit(batched_step)(velocities)
+print(positions)
+```
+
+---
+
+## Differentiable physics (MJX-JAX only)
+
+MJX-JAX supports automatic differentiation through `mjx.step`. You can use `jax.grad`, `jax.jacfwd`, or `jax.jacrev` to differentiate through the physics.
+
+```python
+import jax
+import jax.numpy as jnp
+import mujoco
+from mujoco import mjx
+
+model = mujoco.MjModel.from_xml_string(XML)
+mjx_model = mjx.put_model(model)
+
+@jax.jit
+@jax.grad
+def loss(ctrl):
+    data = mjx.make_data(mjx_model)
+    data = data.replace(ctrl=ctrl)
+    data = mjx.step(mjx_model, data)
+    return jnp.sum(data.qpos ** 2)
+
+# Compute gradient of the loss with respect to controls
+grad = loss(jnp.zeros(model.nu))
+print(grad)
+```
+
+<Warning>
+  Differentiability is only available in **MJX-JAX**. MJX-Warp does not currently support automatic differentiation. See [Warp differentiability](https://nvidia.github.io/warp/user_guide/differentiability.html) for the current Warp roadmap.
+</Warning>
+
+---
+
+## MJX-Warp
+
+MJX-Warp uses [MuJoCo Warp](https://mujoco.readthedocs.io/en/stable/mjwarp/index.html) and is optimized specifically for NVIDIA GPUs. It resolves key performance bottlenecks in MJX-JAX around contacts, constraints, and mesh collisions.
+
+### Basic usage
+
+Pass `impl='warp'` to `mjx.put_model` and `mjx.make_data`:
+
+```python
+import mujoco
+from mujoco import mjx
+
+mj_model = mujoco.MjModel.from_xml_path('/path/to/model.xml')
+
+# Maximum number of contacts and constraints must be specified upfront
+naconmax = 1024  # total contacts for all worlds combined
+njmax = 2048     # constraints per world
+
+model = mjx.put_model(mj_model, impl='warp')
+data = mjx.make_data(mj_model, impl='warp', naconmax=naconmax, njmax=njmax)
+```
+
+<Tip>
+  To tune `naconmax` and `njmax`, load your scene in the MJX viewer (`mjx-viewer --help`) and increase the values as overflows are reported. Scale `naconmax` by the number of parallel environments you intend to run.
+</Tip>
+
+### CUDA graph modes
+
+MJX-Warp uses CUDA graphs to cache kernel launches and reduce overhead. The graph mode is configured via the `graph_mode` argument:
+
+```python
+import mujoco.mjx.warp as mjxw
+from mujoco import mjx
+
+model = mjx.put_model(mj_model, impl='warp', graph_mode=mjxw.GraphMode.WARP_STAGED)
+```
+
+| Mode | Description |
+|---|---|
+| `WARP` (default) | Captures CUDA graphs internally; may re-capture if JAX changes buffer pointers |
+| `WARP_STAGED` | Adds staging buffers for stable pointers; captures once, uses more memory |
+| `WARP_STAGED_EX` | Like `WARP_STAGED` but moves copy operations outside the graph |
+
+Steps per second benchmarks (Humanoid / Aloha Pot scenes):
+
+| Configuration | Humanoid | Aloha Pot |
+|---|---|---|
+| Pure Warp (no JAX FFI) | 3.35M | 2.45M |
+| JAX FFI (`WARP`) | 2.96M | 2.33M |
+| JAX FFI (`WARP_STAGED`) | 2.67M | 1.96M |
+| JAX FFI (`WARP` + forced recaptures) | 0.80M | 0.65M |
+
+### Batch rendering
+
+MJX-Warp includes a hardware-accelerated batch renderer for pixel observations across parallel environments:
+
+```python
+import jax
+import mujoco
+from mujoco import mjx
+from mujoco.mjx import create_render_context, get_rgb
+
+nworld = 64
+rc = create_render_context(
+    mjm=model,
+    nworld=nworld,
+    cam_res=(128, 128),
+    use_textures=True,
+    use_shadows=False,
+    render_rgb=[True],
+    render_depth=[False],
+    enabled_geom_groups=[0, 1, 2],
+)
+
+@jax.jit
+def render_fn(mx, d, rc_pytree):
+    d = mjx.refit_bvh(mx, d, rc_pytree)
+    pixels, _ = mjx.render(mx, d, rc_pytree)
+    rgb = get_rgb(rc_pytree, 0, pixels)  # camera index 0
+    return rgb, d
+
+rgb, data = render_fn(model, data, rc.pytree())
+```
+
+---
+
+## Command-line tools
+
+The `mujoco-mjx` package installs two command-line utilities:
+
+```bash
+# Benchmark your scene for performance tuning
+mjx-testspeed --mjcf=/path/to/model.xml --base_path=.
+
+# Launch an interactive viewer running MJX physics (not C MuJoCo)
+mjx-viewer --help
+```
+
+`mjx-testspeed` reports total simulation time, steps per second, and realtime factor across all available devices.
+
+---
+
+## CLI tools
+
+Installing `mujoco-mjx` adds two command-line tools:
+
+```bash
+# Benchmark simulation speed (steps per second) for a given model
+mjx-testspeed --mjcf=/path/to/model.xml --batch_size=1024
+
+# Launch an interactive MJX viewer (requires a GPU)
+mjx-viewer --mjcf=/path/to/model.xml
+```
+
+`mjx-testspeed` reports throughput in steps per second for the specified batch size, which is useful for measuring GPU utilization and comparing backend performance.
+
+---
+
+## Feature parity
+
+MJX supports most MuJoCo simulation features. If you load a model referencing an unsupported feature, MJX raises an exception at `put_model` time.
+
+| Category | MJX-Warp | MJX-JAX |
+|---|---|---|
+| Dynamics | Forward + Inverse | Forward + Inverse |
+| Differentiability | No | Yes (mostly supported) |
+| Joint types | All | `FREE`, `BALL`, `SLIDE`, `HINGE` |
+| Actuator dynamics | All | `NONE`, `INTEGRATOR`, `FILTER`, `FILTEREXACT`, `MUSCLE` |
+| Geom types | All | `PLANE`, `HFIELD`, `SPHERE`, `CAPSULE`, `BOX`, `MESH` (full); `ELLIPSOID`, `CYLINDER` (primitives only) |
+| Equality constraints | All | `CONNECT`, `WELD`, `JOINT`, `TENDON` |
+| Integrators | All except `IMPLICIT` | `EULER`, `RK4`, `IMPLICITFAST` |
+| Solvers | All except `PGS`, noslip | `CG`, `NEWTON` |
+| Tendon wrapping | All | `JOINT`, `SITE`, `PULLEY`, `SPHERE`, `CYLINDER` |
+| Sensors | All except `PLUGIN` | Most — see note below |
+| Flex | `VERTCOLLIDE`, `ELASTICITY` | Not supported |
+| Lights | Yes | Positions and directions |
+| Batch rendering | Yes (hardware-accelerated) | Slow for meshes |
+
+<Note>
+  Supported sensors in MJX-JAX include: `MAGNETOMETER`, `RANGEFINDER`, `JOINTPOS`, `JOINTVEL`, `ACTUATORPOS`, `ACTUATORVEL`, `FRAMEPOS`, `FRAMELINVEL`, `FRAMEANGVEL`, `SUBTREECOM`, `TOUCH`, `CONTACT`, `ACCELEROMETER`, `FORCE`, `TORQUE`, `ACTUATORFRC`, and more.
+</Note>
+
+---
+
+## Performance tuning (MJX-JAX)
+
+<Note>
+  Many of the sharp edges below are resolved by switching to **MJX-Warp**.
+</Note>
+
+### Solver settings
+
+Reduce solver iterations to the minimum that keeps your simulation stable. The `NEWTON` solver converges quickly (often in a single iteration) and performs well on GPU:
+
+```xml
+<option iterations="1" ls_iterations="4" solver="Newton"/>
+```
+
+### Explicit contact pairs
+
+Limit collision detection to relevant geom pairs to dramatically improve performance:
+
+```xml
+<contact>
+  <pair geom1="foot_left" geom2="floor"/>
+  <pair geom1="foot_right" geom2="floor"/>
+</contact>
+```
+
+### Mesh convex hull size
+
+Keep `maxhullvert` at 64 or fewer vertices for reasonable convex mesh collision performance:
+
+```xml
+<asset>
+  <mesh file="hand.obj" maxhullvert="64"/>
+</asset>
+```
+
+### GPU environment variable
+
+Enable the Triton-based GEMM emitter for a ~30% speedup on NVIDIA GPUs:
+
+```bash
+export XLA_FLAGS=--xla_gpu_triton_gemm_any=true
+```
+
+### When MJX-JAX underperforms
+
+- **Single scene simulation**: MJX-JAX can be 10x slower than CPU MuJoCo for a single environment. Use batches of thousands of environments for GPU efficiency.
+- **Large mesh collisions**: The branchless SAT algorithm works well for meshes with ≤200 vertices (primitive collisions) or ≤32 vertices (convex-convex). Use `maxhullvert` to cap complexity.
+- **Many contacts**: Broad-phase branching is expensive on GPU. Use explicit contact pairs and the `max_contact_points` / `max_geom_pairs` custom numeric parameters to cap the contact budget.

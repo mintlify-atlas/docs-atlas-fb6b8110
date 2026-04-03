@@ -1,0 +1,552 @@
+---
+title: "API Functions"
+description: "Complete reference for MuJoCo C API functions, organized by category. Covers model loading, simulation stepping, mjData management, kinematics, collision, math utilities, and derivatives."
+---
+
+The main header [`mujoco.h`](https://github.com/google-deepmind/mujoco/blob/main/include/mujoco/mujoco.h) exposes a large number of functions. The functions that most users need are a small fraction of the total. API functions can be classified as main entry points, support functions, visualization/rendering, math utilities, and derivatives.
+
+## Parse and compile
+
+Functions for loading, compiling, copying, saving, and freeing model objects.
+
+```c
+mjModel* mj_loadXML(const char* filename, const mjVFS* vfs, char* error, int error_sz);
+mjSpec*  mj_parseXML(const char* filename, const mjVFS* vfs, char* error, int error_sz);
+mjSpec*  mj_parseXMLString(const char* xml, const mjVFS* vfs, char* error, int error_sz);
+mjModel* mj_compile(mjSpec* s, const mjVFS* vfs);
+int      mj_recompile(mjSpec* s, const mjVFS* vfs, mjModel* m, mjData* d);
+int      mj_copyBack(mjSpec* s, const mjModel* m);
+mjModel* mj_copyModel(mjModel* dest, const mjModel* src);
+void     mj_saveModel(const mjModel* m, const char* filename, void* buffer, int buffer_sz);
+mjModel* mj_loadModel(const char* filename, const mjVFS* vfs);
+void     mj_deleteModel(mjModel* m);
+int      mj_saveLastXML(const char* filename, const mjModel* m, char* error, int error_sz);
+int      mj_saveXML(const mjSpec* s, const char* filename, char* error, int error_sz);
+int      mj_saveXMLString(const mjSpec* s, char* xml, int xml_sz, char* error, int error_sz);
+```
+
+<ParamField name="mj_loadXML" type="mjModel*">
+  Parse an XML file in MJCF or URDF format, compile it, and return a low-level model. If `vfs` is not NULL, files are looked up in the VFS before disk. If `error` is not NULL, it must have size `error_sz`. Returns NULL on failure; check `error` for the message.
+
+  <Expandable title="Parameters">
+    <ParamField name="filename" type="const char*" required>
+      Path to the MJCF or URDF XML file.
+    </ParamField>
+    <ParamField name="vfs" type="const mjVFS*">
+      Virtual file system for in-memory assets. Pass NULL to read all assets from disk.
+    </ParamField>
+    <ParamField name="error" type="char*">
+      Buffer to receive error messages. Pass NULL to suppress error output.
+    </ParamField>
+    <ParamField name="error_sz" type="int">
+      Size of the error buffer in bytes.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField name="mj_compile" type="mjModel*">
+  Compile an `mjSpec` into a low-level `mjModel`. The spec object is not modified and can be reused. Returns NULL on failure.
+
+  <Expandable title="Parameters">
+    <ParamField name="s" type="mjSpec*" required>
+      High-level model specification, created with `mj_makeSpec` or parsed with `mj_parseXML`.
+    </ParamField>
+    <ParamField name="vfs" type="const mjVFS*">
+      Virtual file system for resolving asset references. Pass NULL to use disk.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField name="mj_copyModel" type="mjModel*">
+  Copy an `mjModel`. If `dest` is NULL, allocates a new model; otherwise copies into the existing destination. The destination must have been allocated with compatible sizes.
+</ParamField>
+
+<Note>
+`mj_loadXML` is the primary entry point for most workflows. For programmatic model construction or editing, create an `mjSpec` with `mj_makeSpec` or `mj_parseXML`, modify it, then call `mj_compile`.
+</Note>
+
+---
+
+## Main simulation
+
+The primary functions for advancing time and computing dynamics.
+
+```c
+void mj_step(const mjModel* m, mjData* d);
+void mj_step1(const mjModel* m, mjData* d);
+void mj_step2(const mjModel* m, mjData* d);
+void mj_forward(const mjModel* m, mjData* d);
+void mj_inverse(const mjModel* m, mjData* d);
+void mj_forwardSkip(const mjModel* m, mjData* d, int skipstage, int skipsensor);
+void mj_inverseSkip(const mjModel* m, mjData* d, int skipstage, int skipsensor);
+```
+
+<ParamField name="mj_step" type="void">
+  Advance the simulation by one timestep. Calls `mjcb_control` (if installed) to obtain external forces and controls, then runs the full forward dynamics and integrates in time. This is the main entry point for most simulations.
+
+  <Expandable title="Parameters">
+    <ParamField name="m" type="const mjModel*" required>
+      Compiled model.
+    </ParamField>
+    <ParamField name="d" type="mjData*" required>
+      Simulation state. On return, `d->time` is advanced by `m->opt.timestep` and all position/velocity/acceleration fields are updated.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField name="mj_step1" type="void">
+  First half of a split simulation step. Runs position- and velocity-dependent computations but does not yet apply controls. Call this to read sensor data before setting `d->ctrl`, then call `mj_step2`.
+</ParamField>
+
+<ParamField name="mj_step2" type="void">
+  Second half of a split simulation step. Reads controls from `d->ctrl` (already set by the caller after `mj_step1`), computes actuation and constraint forces, and integrates.
+</ParamField>
+
+<ParamField name="mj_forward" type="void">
+  Run full forward dynamics without integrating in time. Equivalent to `mj_step` minus the final integration, so `d->qacc` is computed but `d->time`, `d->qpos`, and `d->qvel` are not updated.
+</ParamField>
+
+<ParamField name="mj_inverse" type="void">
+  Run inverse dynamics. `d->qacc` must be set before calling. Computes `d->qfrc_inverse`: the generalized force that would produce the specified acceleration given the current state. Useful for motion analysis and control design.
+</ParamField>
+
+<Tip>
+Use `mj_step1` / `mj_step2` when you need to read position- and velocity-dependent quantities (such as sensor values) before setting controls. This is equivalent to using `mjcb_control` but without the callback overhead.
+</Tip>
+
+**Typical simulation loop:**
+
+```c
+// Load model and create data
+mjModel* m = mj_loadXML("model.xml", NULL, error, sizeof(error));
+mjData*  d = mj_makeData(m);
+
+while (d->time < 10.0) {
+    // Optionally set controls before stepping
+    for (int i = 0; i < m->nu; i++) {
+        d->ctrl[i] = 0.0;
+    }
+    mj_step(m, d);
+}
+
+mj_deleteData(d);
+mj_deleteModel(m);
+```
+
+---
+
+## mjData management
+
+Functions for allocating, copying, resetting, and freeing simulation state.
+
+```c
+mjData* mj_makeData(const mjModel* m);
+mjData* mj_copyData(mjData* dest, const mjModel* m, const mjData* src);
+void    mj_resetData(const mjModel* m, mjData* d);
+void    mj_resetDataDebug(const mjModel* m, mjData* d, unsigned char debug_value);
+void    mj_resetDataKeyframe(const mjModel* m, mjData* d, int key);
+void    mj_deleteData(mjData* d);
+void    mj_setKeyframe(mjModel* m, const mjData* d, int k);
+```
+
+<ParamField name="mj_makeData" type="mjData*">
+  Allocate an `mjData` corresponding to the given model. All fields are initialized to the default configuration (`qpos0`). Returns NULL if allocation fails.
+
+  <Expandable title="Parameters">
+    <ParamField name="m" type="const mjModel*" required>
+      Compiled model. The model must remain valid for the lifetime of the returned `mjData`.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField name="mj_copyData" type="mjData*">
+  Copy one `mjData` into another. If `dest` is NULL, a new `mjData` is allocated. The model `m` is used only for size information. Returns `dest` (or a new allocation if `dest` was NULL).
+</ParamField>
+
+<ParamField name="mj_resetData" type="void">
+  Reset all fields in `mjData` to their default values (as in `mj_makeData`). Does not free and reallocate memory.
+</ParamField>
+
+<ParamField name="mj_resetDataKeyframe" type="void">
+  Reset `mjData` to defaults, then set position, velocity, and control fields from the keyframe at index `key`. If `key` is out of range, behaves like `mj_resetData`.
+
+  <Expandable title="Parameters">
+    <ParamField name="m" type="const mjModel*" required>
+      Compiled model containing keyframe data.
+    </ParamField>
+    <ParamField name="d" type="mjData*" required>
+      Simulation state to reset.
+    </ParamField>
+    <ParamField name="key" type="int" required>
+      Keyframe index in `[0, m->nkey)`. Values outside this range trigger a plain reset.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<Warning>
+Always call `mj_deleteData(d)` before `mj_deleteModel(m)`. The data object holds internal references that are resolved against the model.
+</Warning>
+
+---
+
+## Support functions
+
+High-level support functions that require both `mjModel` and `mjData`.
+
+```c
+// State management
+int    mj_stateSize(const mjModel* m, int sig);
+void   mj_getState(const mjModel* m, const mjData* d, mjtNum* state, int sig);
+void   mj_setState(const mjModel* m, mjData* d, const mjtNum* state, int sig);
+void   mj_copyState(const mjModel* m, const mjData* src, mjData* dst, int sig);
+
+// Jacobians
+void   mj_jac(const mjModel* m, const mjData* d, mjtNum* jacp, mjtNum* jacr,
+               const mjtNum point[3], int body);
+void   mj_jacBody(const mjModel* m, const mjData* d, mjtNum* jacp, mjtNum* jacr, int body);
+void   mj_jacSite(const mjModel* m, const mjData* d, mjtNum* jacp, mjtNum* jacr, int site);
+void   mj_jacGeom(const mjModel* m, const mjData* d, mjtNum* jacp, mjtNum* jacr, int geom);
+
+// Forces and contacts
+void   mj_applyFT(const mjModel* m, mjData* d, const mjtNum force[3], const mjtNum torque[3],
+                  const mjtNum point[3], int body, mjtNum* qfrc_target);
+void   mj_contactForce(const mjModel* m, const mjData* d, int id, mjtNum result[6]);
+
+// Miscellaneous
+mjtNum mj_getTotalmass(const mjModel* m);
+void   mj_setTotalmass(mjModel* m, mjtNum newmass);
+void   mj_normalizeQuat(const mjModel* m, mjtNum* qpos);
+void   mj_integratePos(const mjModel* m, mjtNum* qpos, const mjtNum* qvel, mjtNum dt);
+void   mj_differentiatePos(const mjModel* m, mjtNum* qvel, mjtNum dt,
+                            const mjtNum* qpos1, const mjtNum* qpos2);
+int    mj_version(void);
+const char* mj_versionString(void);
+```
+
+---
+
+## Pipeline components
+
+Sub-functions called internally by `mj_step`, `mj_forward`, and `mj_inverse`. Exposed for advanced use cases where only part of the pipeline needs to run.
+
+```c
+// Forward pipeline
+void mj_fwdPosition(const mjModel* m, mjData* d);
+void mj_fwdVelocity(const mjModel* m, mjData* d);
+void mj_fwdActuation(const mjModel* m, mjData* d);
+void mj_fwdAcceleration(const mjModel* m, mjData* d);
+void mj_fwdConstraint(const mjModel* m, mjData* d);
+
+// Inverse pipeline
+void mj_invPosition(const mjModel* m, mjData* d);
+void mj_invVelocity(const mjModel* m, mjData* d);
+void mj_invConstraint(const mjModel* m, mjData* d);
+
+// Integrators
+void mj_Euler(const mjModel* m, mjData* d);
+void mj_RungeKutta(const mjModel* m, mjData* d, int N);
+void mj_implicit(const mjModel* m, mjData* d);
+```
+
+### Sub-components
+
+Fine-grained functions called from within the pipeline stages above.
+
+```c
+void mj_kinematics(const mjModel* m, mjData* d);       // forward kinematics
+void mj_comPos(const mjModel* m, mjData* d);            // CoM positions in global frame
+void mj_camlight(const mjModel* m, mjData* d);          // camera and light positions
+void mj_tendon(const mjModel* m, mjData* d);            // tendon lengths and moment arms
+void mj_transmission(const mjModel* m, mjData* d);      // actuator transmission
+void mj_crb(const mjModel* m, mjData* d);               // composite rigid body inertia
+void mj_factorM(const mjModel* m, mjData* d);           // L'*D*L factorization of inertia
+void mj_solveM(const mjModel* m, mjData* d,             // solve M*x = y
+               mjtNum* x, const mjtNum* y, int n);
+void mj_collision(const mjModel* m, mjData* d);         // collision detection
+void mj_makeConstraint(const mjModel* m, mjData* d);    // build constraint system
+void mj_passive(const mjModel* m, mjData* d);           // passive forces
+void mj_rne(const mjModel* m, mjData* d,                // recursive Newton-Euler
+            int flg_acc, mjtNum* result);
+```
+
+<Info>
+Call `mj_kinematics` after changing `d->qpos` to update all body positions and orientations before reading `d->xpos`, `d->xquat`, or other position-dependent fields.
+</Info>
+
+---
+
+## Name/ID utilities
+
+```c
+int         mj_name2id(const mjModel* m, int type, const char* name);
+const char* mj_id2name(const mjModel* m, int type, int id);
+```
+
+<ParamField name="mj_name2id" type="int">
+  Get the integer ID of an object given its `mjtObj` type and name string. Returns `-1` if not found.
+
+  <Expandable title="Parameters">
+    <ParamField name="m" type="const mjModel*" required>
+      Compiled model containing the name table.
+    </ParamField>
+    <ParamField name="type" type="int" required>
+      Object type from `mjtObj` (e.g., `mjOBJ_BODY`, `mjOBJ_JOINT`, `mjOBJ_GEOM`).
+    </ParamField>
+    <ParamField name="name" type="const char*" required>
+      Name string as defined in the MJCF model.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField name="mj_id2name" type="const char*">
+  Get the name string of an object given its `mjtObj` type and integer ID. Returns NULL if the object has no name or the ID is out of range. The returned pointer is into the model's internal name buffer and is valid for the lifetime of the model.
+</ParamField>
+
+**Example:**
+
+```c
+// Look up a body by name
+int torso_id = mj_name2id(m, mjOBJ_BODY, "torso");
+if (torso_id >= 0) {
+    mjtNum* pos = d->xpos + 3 * torso_id;
+    printf("torso position: %.3f %.3f %.3f\n", pos[0], pos[1], pos[2]);
+}
+
+// Look up a joint ID
+int knee_id = mj_name2id(m, mjOBJ_JOINT, "knee_left");
+```
+
+---
+
+## Math utilities
+
+### Vector math
+
+```c
+void   mju_zero(mjtNum* res, int n);
+void   mju_fill(mjtNum* res, mjtNum val, int n);
+void   mju_copy(mjtNum* res, const mjtNum* vec, int n);
+void   mju_scl(mjtNum* res, const mjtNum* vec, mjtNum scl, int n);
+void   mju_add(mjtNum* res, const mjtNum* vec1, const mjtNum* vec2, int n);
+void   mju_sub(mjtNum* res, const mjtNum* vec1, const mjtNum* vec2, int n);
+void   mju_addToScl(mjtNum* res, const mjtNum* vec, mjtNum scl, int n);
+mjtNum mju_dot(const mjtNum* vec1, const mjtNum* vec2, int n);
+mjtNum mju_norm(const mjtNum* res, int n);
+mjtNum mju_normalize(mjtNum* res, int n);
+```
+
+<ParamField name="mju_dot" type="mjtNum">
+  Return the dot product of two vectors of length `n`.
+</ParamField>
+
+<ParamField name="mju_normalize" type="mjtNum">
+  Normalize a vector in-place. Returns the length before normalization. If the vector is zero, it is left unchanged and 0 is returned.
+</ParamField>
+
+### Matrix math
+
+```c
+void mju_mulMatVec(mjtNum* res, const mjtNum* mat, const mjtNum* vec, int nr, int nc);
+void mju_mulMatTVec(mjtNum* res, const mjtNum* mat, const mjtNum* vec, int nr, int nc);
+void mju_mulMatMat(mjtNum* res, const mjtNum* mat1, const mjtNum* mat2, int r1, int c1, int c2);
+void mju_transpose(mjtNum* res, const mjtNum* mat, int nr, int nc);
+void mju_symmetrize(mjtNum* res, const mjtNum* mat, int n);
+void mju_eye(mjtNum* mat, int n);
+void mju_sqrMatTD(mjtNum* res, const mjtNum* mat, const mjtNum* diag, int nr, int nc);
+```
+
+<ParamField name="mju_mulMatVec" type="void">
+  Multiply matrix `mat` (shape `nr × nc`) by vector `vec` (length `nc`), writing the result to `res` (length `nr`). Equivalent to `res = mat * vec`.
+
+  <Expandable title="Parameters">
+    <ParamField name="res" type="mjtNum*" required>
+      Output vector of length `nr`.
+    </ParamField>
+    <ParamField name="mat" type="const mjtNum*" required>
+      Row-major matrix of shape `nr × nc`.
+    </ParamField>
+    <ParamField name="vec" type="const mjtNum*" required>
+      Input vector of length `nc`.
+    </ParamField>
+    <ParamField name="nr" type="int" required>
+      Number of rows in `mat`.
+    </ParamField>
+    <ParamField name="nc" type="int" required>
+      Number of columns in `mat`.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+### Quaternion math
+
+```c
+void mju_rotVecQuat(mjtNum res[3], const mjtNum vec[3], const mjtNum quat[4]);
+void mju_negQuat(mjtNum res[4], const mjtNum quat[4]);
+void mju_mulQuat(mjtNum res[4], const mjtNum quat1[4], const mjtNum quat2[4]);
+void mju_mulQuatAxis(mjtNum res[4], const mjtNum quat[4], const mjtNum axis[3]);
+void mju_axisAngle2Quat(mjtNum res[4], const mjtNum axis[3], mjtNum angle);
+void mju_quat2Vel(mjtNum res[3], const mjtNum quat[4], mjtNum dt);
+void mju_subQuat(mjtNum res[3], const mjtNum qa[4], const mjtNum qb[4]);
+void mju_quat2Mat(mjtNum res[9], const mjtNum quat[4]);
+void mju_mat2Quat(mjtNum quat[4], const mjtNum mat[9]);
+void mju_quatIntegrate(mjtNum quat[4], const mjtNum vel[3], mjtNum scale);
+void mju_euler2Quat(mjtNum quat[4], const mjtNum euler[3], const char* seq);
+```
+
+<ParamField name="mju_mulQuat" type="void">
+  Multiply two quaternions: `res = quat1 * quat2`. All arrays have length 4 in `[w, x, y, z]` order. The result represents the composition of the two rotations.
+</ParamField>
+
+<ParamField name="mju_euler2Quat" type="void">
+  Convert Euler angles (in radians) to a quaternion. The `seq` string (e.g., `"xyz"`, `"ZYX"`) specifies the rotation order; lowercase letters indicate intrinsic rotations, uppercase indicate extrinsic rotations.
+</ParamField>
+
+### Pose transformations
+
+```c
+void mju_mulPose(mjtNum posres[3], mjtNum quatres[4],
+                 const mjtNum pos1[3], const mjtNum quat1[4],
+                 const mjtNum pos2[3], const mjtNum quat2[4]);
+void mju_negPose(mjtNum posres[3], mjtNum quatres[4],
+                 const mjtNum pos[3], const mjtNum quat[4]);
+void mju_trnVecPose(mjtNum res[3], const mjtNum pos[3], const mjtNum quat[4],
+                    const mjtNum vec[3]);
+```
+
+### Decompositions
+
+```c
+int  mju_cholFactor(mjtNum* mat, int n, mjtNum mindiag);
+void mju_cholSolve(mjtNum* res, const mjtNum* mat, const mjtNum* vec, int n);
+int  mju_cholUpdate(mjtNum* mat, mjtNum* x, int n, int flg_plus);
+int  mju_eig3(mjtNum eigval[3], mjtNum eigvec[9], mjtNum quat[4], const mjtNum mat[9]);
+int  mju_boxQP(mjtNum* res, mjtNum* R, int* index, const mjtNum* H, const mjtNum* g, int n,
+               const mjtNum* lower, const mjtNum* upper);
+```
+
+---
+
+## Derivatives
+
+Finite-difference Jacobians for control-theoretic analysis and learning.
+
+```c
+void mjd_transitionFD(const mjModel* m, mjData* d, mjtNum eps, mjtByte flg_centered,
+                      mjtNum* A, mjtNum* B, mjtNum* C, mjtNum* D);
+
+void mjd_inverseFD(const mjModel* m, mjData* d, mjtNum eps, mjtByte flg_actuation,
+                   mjtNum* DfDq, mjtNum* DfDv, mjtNum* DfDa,
+                   mjtNum* DsDq, mjtNum* DsDv, mjtNum* DsDa,
+                   mjtNum* DmDq);
+```
+
+<ParamField name="mjd_transitionFD" type="void">
+  Compute finite-differenced transition matrices in control-theory notation:
+
+  ```
+  d(x_next) = A * dx + B * du
+  d(sensor) = C * dx + D * du
+  ```
+
+  where `x = [qpos; qvel; act]` is the state vector of dimension `2*nv + na`.
+
+  <Expandable title="Parameters">
+    <ParamField name="m" type="const mjModel*" required>
+      Compiled model.
+    </ParamField>
+    <ParamField name="d" type="mjData*" required>
+      Simulation state at the linearization point. The state is restored after the call.
+    </ParamField>
+    <ParamField name="eps" type="mjtNum" required>
+      Finite-difference perturbation size. Typical values: `1e-6` (forward) or `1e-5` (centered).
+    </ParamField>
+    <ParamField name="flg_centered" type="mjtByte" required>
+      Use centered differences if nonzero (more accurate, twice the cost), forward differences if zero.
+    </ParamField>
+    <ParamField name="A" type="mjtNum*">
+      State transition matrix, shape `(2*nv+na) × (2*nv+na)`. Pass NULL to skip.
+    </ParamField>
+    <ParamField name="B" type="mjtNum*">
+      Control matrix, shape `(2*nv+na) × nu`. Pass NULL to skip.
+    </ParamField>
+    <ParamField name="C" type="mjtNum*">
+      Sensor-state Jacobian, shape `nsensordata × (2*nv+na)`. Pass NULL to skip.
+    </ParamField>
+    <ParamField name="D" type="mjtNum*">
+      Sensor-control Jacobian, shape `nsensordata × nu`. Pass NULL to skip.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+**Example — compute linearized dynamics:**
+
+```c
+// Allocate transition matrices
+int nx = 2 * m->nv + m->na;
+mjtNum* A = mju_malloc(nx * nx * sizeof(mjtNum));
+mjtNum* B = mju_malloc(nx * m->nu * sizeof(mjtNum));
+
+// Linearize at current state with centered differences
+mjd_transitionFD(m, d, 1e-6, 1, A, B, NULL, NULL);
+
+// A and B are now the linearized dynamics matrices
+// Use them for LQR, Kalman filter, etc.
+
+mju_free(A);
+mju_free(B);
+```
+
+---
+
+## Ray casting
+
+```c
+mjtNum mj_ray(const mjModel* m, const mjData* d,
+              const mjtNum pnt[3], const mjtNum vec[3],
+              const mjtByte* geomgroup, mjtByte flg_static, int bodyexclude,
+              int geomid[1], mjtNum normal[3]);
+
+void   mj_multiRay(const mjModel* m, mjData* d,
+                   const mjtNum pnt[3], const mjtNum* vec,
+                   const mjtByte* geomgroup, mjtByte flg_static, int bodyexclude,
+                   int* geomid, mjtNum* dist, mjtNum* normal, int nray, mjtNum cutoff);
+```
+
+<ParamField name="mj_ray" type="mjtNum">
+  Intersect a ray `(pnt + x*vec, x >= 0)` with visible geoms, excluding the body `bodyexclude` and any geoms not in the specified groups. Returns the distance `x` to the nearest surface, or `-1` if no intersection. Optionally writes the geom ID and surface normal.
+</ParamField>
+
+---
+
+## Virtual file system
+
+```c
+void mj_defaultVFS(mjVFS* vfs);
+int  mj_addFileVFS(mjVFS* vfs, const char* directory, const char* filename);
+int  mj_addBufferVFS(mjVFS* vfs, const char* name, const void* buffer, int nbuffer);
+int  mj_deleteFileVFS(mjVFS* vfs, const char* filename);
+void mj_deleteVFS(mjVFS* vfs);
+int  mj_mountVFS(mjVFS* vfs, const char* filepath, const mjpResourceProvider* provider);
+```
+
+The VFS allows you to load model assets from memory instead of disk. Initialize with `mj_defaultVFS`, add buffers or files, then pass the VFS pointer to `mj_loadXML` or `mj_compile`. Free with `mj_deleteVFS` when done.
+
+---
+
+## Error and memory
+
+```c
+void mju_error(const char* msg);
+void mju_warning(const char* msg);
+void mju_error_i(const char* msg, int i);
+void mju_warning_i(const char* msg, int i);
+void mju_error_s(const char* msg, const char* text);
+void mju_warning_s(const char* msg, const char* text);
+void mju_clearHandlers(void);
+void* mju_malloc(size_t size);
+void  mju_free(void* ptr);
+```
+
+<Warning>
+`mju_error` does not return. Install a custom handler via `mju_user_error` if you need to intercept errors (e.g., to throw a C++ exception). The custom handler must exit the process or throw; returning from it is undefined behavior.
+</Warning>

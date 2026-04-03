@@ -1,80 +1,285 @@
 ---
 title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+description: "Load a model, run a simulation step, read state, and launch the interactive viewer — in under five minutes."
 ---
 
-## Get started in three steps
+## Prerequisites
 
-Get your documentation site running locally and make your first customization.
+Install MuJoCo before continuing. The Python path is the quickest:
 
-### Step 1: Set up your local environment
+```bash
+pip install mujoco
+```
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+See the [installation guide](/installation) for all options including prebuilt binaries and MJX.
 
-### Step 2: Deploy your changes
+## Run your first simulation
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+<Steps>
+  <Step title="Import MuJoCo and define a model">
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+    MuJoCo models are written in **MJCF** — a human-readable XML format. The simplest model contains a world body with a light, a ground plane, and one free-floating body.
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+    <Tabs>
+      <Tab title="Python">
+        ```python
+        import mujoco
+        import numpy as np
 
-### Step 3: Go live
+        xml = """
+        <mujoco>
+          <worldbody>
+            <light diffuse=".5 .5 .5" pos="0 0 3" dir="0 0 -1"/>
+            <geom type="plane" size="1 1 0.1" rgba=".9 .0 .0 1"/>
+            <body pos="0 0 1">
+              <joint type="free"/>
+              <geom type="box" size=".1 .2 .3" rgba="0 .9 0 1"/>
+            </body>
+          </worldbody>
+        </mujoco>
+        """
+        ```
+      </Tab>
+      <Tab title="C">
+        Save the model as `hello.xml`:
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+        ```xml
+        <mujoco>
+          <worldbody>
+            <light diffuse=".5 .5 .5" pos="0 0 3" dir="0 0 -1"/>
+            <geom type="plane" size="1 1 0.1" rgba=".9 0 0 1"/>
+            <body pos="0 0 1">
+              <joint type="free"/>
+              <geom type="box" size=".1 .2 .3" rgba="0 .9 0 1"/>
+            </body>
+          </worldbody>
+        </mujoco>
+        ```
+
+        The `free` joint gives the box 6 degrees of freedom so it falls under gravity and lands on the plane.
+      </Tab>
+    </Tabs>
+
+  </Step>
+
+  <Step title="Load the model and allocate data">
+
+    MuJoCo separates simulation state into two structures:
+
+    - **`mjModel`** — the compiled model description. Treated as read-only at runtime. Created once.
+    - **`mjData`** — the simulation workspace containing all time-varying state and intermediate results. Allocated per simulation thread or instance.
+
+    <Tabs>
+      <Tab title="Python">
+        ```python
+        model = mujoco.MjModel.from_xml_string(xml)
+        data  = mujoco.MjData(model)
+        ```
+
+        `from_xml_string` parses and compiles the MJCF string into a low-level `mjModel`. You can also load from a file with `mujoco.MjModel.from_xml_path("model.xml")`.
+      </Tab>
+      <Tab title="C">
+        ```c
+        #include "mujoco.h"
+        #include "stdio.h"
+
+        char error[1000];
+        mjModel* m = mj_loadXML("hello.xml", NULL, error, 1000);
+        if (!m) {
+            printf("%s\n", error);
+            return 1;
+        }
+
+        mjData* d = mj_makeData(m);
+        ```
+
+        `mj_loadXML` returns `NULL` on failure and writes a description into the `error` buffer. Always check the return value.
+      </Tab>
+    </Tabs>
+
+  </Step>
+
+  <Step title="Run the simulation loop">
+
+    Call `mj_step` (C) or `mujoco.mj_step` (Python) in a loop. Each call advances the simulation by one timestep (`mjModel.opt.timestep`, default 2 ms).
+
+    <Tabs>
+      <Tab title="Python">
+        ```python
+        # Simulate until t = 1 second
+        while data.time < 1.0:
+            mujoco.mj_step(model, data)
+        ```
+      </Tab>
+      <Tab title="C">
+        ```c
+        /* Simulate until t = 1 second */
+        while (d->time < 1.0)
+            mj_step(m, d);
+        ```
+      </Tab>
+    </Tabs>
+
+    <Note>
+      This runs the **passive dynamics** — no control signals are applied. The box falls under gravity and comes to rest on the plane.
+    </Note>
+
+  </Step>
+
+  <Step title="Read simulation state">
+
+    After the loop, `mjData` holds the full simulation state. The most commonly accessed fields are:
+
+    | Field | Description |
+    |---|---|
+    | `data.time` | Simulation time in seconds |
+    | `data.qpos` | Generalized positions (joint angles, free-body poses) |
+    | `data.qvel` | Generalized velocities |
+    | `data.qacc` | Generalized accelerations |
+    | `data.ctrl` | Actuator control inputs |
+    | `data.xpos` | Cartesian body positions (world frame) |
+
+    <Tabs>
+      <Tab title="Python">
+        ```python
+        print(f"Time:     {data.time:.3f}s")
+        print(f"Position: {data.qpos}")
+        print(f"Velocity: {data.qvel}")
+        ```
+
+        Expected output (approximate):
+
+        ```
+        Time:     1.000s
+        Position: [ 0.      0.      0.1     1.      0.      0.      0.    ]
+        Velocity: [ 0.      0.     -0.      0.      0.      0.    ]
+        ```
+
+        The 7 values in `qpos` for a free joint are `[x, y, z, qw, qx, qy, qz]` — translation followed by a unit quaternion.
+      </Tab>
+      <Tab title="C">
+        ```c
+        printf("time: %f\n", d->time);
+        printf("qpos[2]: %f\n", d->qpos[2]);  /* z position of the box */
+        ```
+      </Tab>
+    </Tabs>
+
+  </Step>
+
+  <Step title="Clean up (C only)">
+
+    Python's garbage collector handles cleanup automatically. In C, you must free `mjData` and `mjModel` explicitly:
+
+    ```c
+    mj_deleteData(d);
+    mj_deleteModel(m);
+    return 0;
+    ```
+
+  </Step>
+</Steps>
+
+## Complete example
+
+<Tabs>
+  <Tab title="Python">
+    ```python
+    import mujoco
+    import numpy as np
+
+    xml = """
+    <mujoco>
+      <worldbody>
+        <light diffuse=".5 .5 .5" pos="0 0 3" dir="0 0 -1"/>
+        <geom type="plane" size="1 1 0.1" rgba=".9 .0 .0 1"/>
+        <body pos="0 0 1">
+          <joint type="free"/>
+          <geom type="box" size=".1 .2 .3" rgba="0 .9 0 1"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+
+    model = mujoco.MjModel.from_xml_string(xml)
+    data  = mujoco.MjData(model)
+
+    # Run simulation for 1 second
+    while data.time < 1.0:
+        mujoco.mj_step(model, data)
+
+    print(f"Time:     {data.time:.3f}s")
+    print(f"Position: {data.qpos}")
+    print(f"Velocity: {data.qvel}")
+    ```
+  </Tab>
+  <Tab title="C">
+    ```c
+    #include "mujoco.h"
+    #include "stdio.h"
+
+    int main(void) {
+        char error[1000];
+        mjModel* m = mj_loadXML("hello.xml", NULL, error, 1000);
+        if (!m) {
+            printf("%s\n", error);
+            return 1;
+        }
+
+        mjData* d = mj_makeData(m);
+
+        /* Simulate for 1 second */
+        while (d->time < 1.0)
+            mj_step(m, d);
+
+        printf("time: %f\n", d->time);
+
+        mj_deleteData(d);
+        mj_deleteModel(m);
+        return 0;
+    }
+    ```
+  </Tab>
+</Tabs>
+
+## Launch the interactive viewer
+
+The Python package includes MuJoCo's native `simulate` GUI. You can launch it from your own script to inspect and interact with a running simulation in real time.
+
+```python
+import mujoco
+import mujoco.viewer
+
+model = mujoco.MjModel.from_xml_string(xml)
+data  = mujoco.MjData(model)
+
+mujoco.viewer.launch(model, data)
+```
+
+The viewer opens an interactive 3D window. You can:
+
+- Pause and step through the simulation frame by frame
+- Click and drag to apply external forces to any body
+- Toggle visual overlays: contact forces, inertia boxes, joint axes, and more
+- Adjust simulation options such as timestep and integrator in real time
+
+<Note>
+  `mujoco.viewer.launch` blocks until the window is closed. To run the viewer alongside your own simulation loop, use `mujoco.viewer.launch_passive`, which returns immediately and lets you step `mjData` from your own code.
+</Note>
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="Python bindings" icon="python" href="/integrations/python">
+    Full Python API reference — callbacks, rollout module, model editing, and system identification
+  </Card>
+  <Card title="MJCF modeling" icon="file-code" href="/concepts/modeling">
+    Learn the MJCF XML format: bodies, joints, geoms, actuators, and sensors
+  </Card>
+  <Card title="Simulation guide" icon="code" href="/programming/simulation">
+    Control callbacks, state management, multi-threading, and the full computation pipeline
+  </Card>
+  <Card title="MJX — JAX backend" icon="bolt" href="/integrations/mjx">
+    Batched simulation on GPUs and TPUs with differentiable physics
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

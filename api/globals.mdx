@@ -1,0 +1,378 @@
+---
+title: "API Globals"
+description: "Reference for MuJoCo global variables and callbacks: physics callbacks (passive, control, contact filter, sensor, actuator), collision function table, string constants, and numeric constants."
+---
+
+Global variables in MuJoCo fall into five categories:
+
+- **Error and memory callbacks** — override default error handling and memory allocation.
+- **Physics callbacks** — extend the simulation pipeline at well-defined points.
+- **Collision function table** — pairwise near-phase collision functions indexed by geom type.
+- **String constants** — human-readable names for enum values (useful for GUIs).
+- **Numeric constants** — engine limits and array size constants.
+
+All callback pointers are initially `NULL`, which enables default processing. To install a callback, assign a function pointer of the correct type. All callbacks are global, not model-specific — if you simulate multiple models in parallel, they share the same callbacks.
+
+<Warning>
+Callbacks are not thread-safe by default. If you run simulations on multiple threads simultaneously, ensure your callbacks are reentrant or protected by appropriate synchronization.
+</Warning>
+
+---
+
+## Error callbacks
+
+```c
+extern void  (*mju_user_error)(const char*);
+extern void  (*mju_user_warning)(const char*);
+```
+
+<ResponseField name="mju_user_error" type="void (*)(const char*)">
+  Called from within `mju_error`. When installed, this function overrides the default error processing (which prints the message and calls `exit(1)`). The custom handler **must** terminate the program or throw a C++ exception — it must never return normally. If it returns, the behavior of MuJoCo is undefined.
+
+  ```c
+  // Example: throw C++ exception instead of exit
+  void my_error_handler(const char* msg) {
+      throw std::runtime_error(msg);
+  }
+  mju_user_error = my_error_handler;
+  ```
+</ResponseField>
+
+<ResponseField name="mju_user_warning" type="void (*)(const char*)">
+  Called from within `mju_warning`. Unlike the error handler, this function must return without exiting. Use it to redirect warning messages to a logger or accumulate them for later inspection.
+
+  ```c
+  void my_warning_handler(const char* msg) {
+      fprintf(stderr, "[MuJoCo warning] %s\n", msg);
+  }
+  mju_user_warning = my_warning_handler;
+  ```
+</ResponseField>
+
+---
+
+## Memory callbacks
+
+```c
+extern void* (*mju_user_malloc)(size_t);
+extern void  (*mju_user_free)(void*);
+```
+
+<ResponseField name="mju_user_malloc" type="void* (*)(size_t)">
+  If installed, MuJoCo uses this function for all heap allocations instead of the system-aligned malloc. The allocator must return memory aligned on **8-byte boundaries**. Note: the parser and compiler use C++ `new` in some places, which bypasses this mechanism.
+</ResponseField>
+
+<ResponseField name="mju_user_free" type="void (*)(void*)">
+  If installed, MuJoCo uses this function to free any memory it allocated via `mju_user_malloc`. Must be installed together with `mju_user_malloc`.
+</ResponseField>
+
+---
+
+## Physics callbacks
+
+The physics callbacks are the primary mechanism for extending MuJoCo's simulation pipeline. They are called at well-defined points within `mj_step`, `mj_forward`, and `mj_inverse`. Custom callbacks often need parameters not present in MJCF — use `<numeric>` or `<custom>` user data in the model to store such parameters, and write callbacks that check for their presence.
+
+```c
+extern mjfGeneric  mjcb_passive;
+extern mjfGeneric  mjcb_control;
+extern mjfConFilt  mjcb_contactfilter;
+extern mjfSensor   mjcb_sensor;
+extern mjfTime     mjcb_time;
+extern mjfAct      mjcb_act_dyn;
+extern mjfAct      mjcb_act_gain;
+extern mjfAct      mjcb_act_bias;
+```
+
+<ResponseField name="mjcb_passive" type="mjfGeneric">
+  Implements custom passive forces in joint space. Called after standard passive forces (springs, dampers, viscosity) have been computed in `d->qfrc_passive`. The callback should **add to** `d->qfrc_passive` rather than overwrite it, to preserve the standard forces.
+
+  By "passive" we mean forces that depend only on position and velocity, not on control. If your force is more naturally expressed in Cartesian space, use the end-effector Jacobian `mj_jac` to map it to joint space.
+
+  ```c
+  void my_passive(const mjModel* m, mjData* d) {
+      // Add a custom joint-space damping force
+      for (int i = 0; i < m->nv; i++) {
+          d->qfrc_passive[i] -= 0.1 * d->qvel[i];
+      }
+  }
+  mjcb_passive = my_passive;
+  ```
+</ResponseField>
+
+<ResponseField name="mjcb_control" type="mjfGeneric">
+  The most commonly used callback. Implements a control law by writing into `d->ctrl`, `d->qfrc_applied`, and/or `d->xfrc_applied`. Called just before controls and applied forces are needed within `mj_forward` and `mj_step`.
+
+  When using the RK4 integrator, this callback is called **4 times per step**. Control values may depend on position, velocity, and derived quantities, but not on contact forces (which are computed later in the pipeline).
+
+  ```c
+  void my_control(const mjModel* m, mjData* d) {
+      // PD controller example
+      for (int i = 0; i < m->nu; i++) {
+          mjtNum pos_err = 0.0 - d->qpos[i]; // target: zero position
+          mjtNum vel_err = 0.0 - d->qvel[i]; // target: zero velocity
+          d->ctrl[i] = 100.0 * pos_err - 10.0 * vel_err;
+      }
+  }
+  mjcb_control = my_control;
+  ```
+
+  <Info>
+  The alternative to `mjcb_control` is to set `d->ctrl` directly before calling `mj_step`, or to use `mj_step1` / `mj_step2`. The callback approach is required when using RK4, since it is called between sub-steps.
+  </Info>
+</ResponseField>
+
+<ResponseField name="mjcb_contactfilter" type="mjfConFilt">
+  Replaces MuJoCo's default contact filtering logic. Called for each pair of geoms that passed the broadphase test. Returns 1 to suppress the contact, 0 to allow it.
+
+  The default filtering uses `contype`/`conaffinity` masks, parent-child exclusion, and welded-body logic. When this callback is installed, the **entire default mechanism is replaced**, so you must re-implement any default behavior you want to preserve.
+
+  ```c
+  // Allow contact only between specific geom groups
+  int my_contact_filter(const mjModel* m, mjData* d, int geom1, int geom2) {
+      // Suppress self-collisions (same body)
+      if (m->geom_bodyid[geom1] == m->geom_bodyid[geom2]) {
+          return 1; // filter out
+      }
+      return 0; // allow
+  }
+  mjcb_contactfilter = my_contact_filter;
+  ```
+</ResponseField>
+
+<ResponseField name="mjcb_sensor" type="mjfSensor">
+  Populates `d->sensordata` for user-defined sensors (type `mjSENS_USER`). Called once per computation stage (`mjSTAGE_POS`, `mjSTAGE_VEL`, `mjSTAGE_ACC`) when user sensors exist in the model. The callback must fill in all user sensor values for the given stage, respecting the dimensionality defined in MJCF.
+
+  ```c
+  void my_sensor(const mjModel* m, mjData* d, int stage) {
+      if (stage == mjSTAGE_POS) {
+          // Find user sensor "my_sensor" and write to its slot
+          int sensor_id = mj_name2id(m, mjOBJ_SENSOR, "my_sensor");
+          if (sensor_id >= 0) {
+              int adr = m->sensor_adr[sensor_id];
+              d->sensordata[adr] = /* custom measurement */;
+          }
+      }
+  }
+  mjcb_sensor = my_sensor;
+  ```
+</ResponseField>
+
+<ResponseField name="mjcb_time" type="mjfTime">
+  Enables the built-in profiler. When installed, MuJoCo calls this function to record timestamps and accumulates timing statistics in `d->timer`. The return value is a time value; the units are user-defined but `simulate.cc` assumes milliseconds. Use a high-resolution timer (microsecond precision or better).
+
+  ```c
+  mjtNum my_timer(void) {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      return ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6; // milliseconds
+  }
+  mjcb_time = my_timer;
+  ```
+</ResponseField>
+
+<ResponseField name="mjcb_act_dyn" type="mjfAct">
+  Implements custom actuator dynamics. Called for actuators with `dyntype = mjDYN_USER`. Must return the time-derivative of the activation state `d->act[id]` for the specified actuator. If not installed but user-dynamics actuators exist, their derivatives are set to 0.
+
+  ```c
+  mjtNum my_act_dyn(const mjModel* m, const mjData* d, int id) {
+      // First-order filter: da/dt = (u - a) / tau
+      mjtNum tau = m->actuator_dynprm[id * mjNDYN + 0];
+      return (d->ctrl[id] - d->act[id]) / tau;
+  }
+  mjcb_act_dyn = my_act_dyn;
+  ```
+</ResponseField>
+
+<ResponseField name="mjcb_act_gain" type="mjfAct">
+  Implements custom actuator gains. Called for actuators with `gaintype = mjGAIN_USER`. Must return the scalar gain for the specified actuator. If not installed but user-gain actuators exist, their gains are set to 1.
+
+  ```c
+  mjtNum my_act_gain(const mjModel* m, const mjData* d, int id) {
+      // Gain that varies with actuator length
+      mjtNum length = d->actuator_length[id];
+      return 1.0 - 0.5 * length; // linear falloff example
+  }
+  mjcb_act_gain = my_act_gain;
+  ```
+</ResponseField>
+
+<ResponseField name="mjcb_act_bias" type="mjfAct">
+  Implements custom actuator biases. Called for actuators with `biastype = mjBIAS_USER`. Must return the scalar bias for the specified actuator. If not installed but user-bias actuators exist, their biases are set to 0.
+</ResponseField>
+
+**Complete example — control callback with model inspection:**
+
+```c
+// Custom control callback
+void my_control(const mjModel* m, mjData* d) {
+    // Set actuator controls
+    for (int i = 0; i < m->nu; i++) {
+        d->ctrl[i] = /* your control law */;
+    }
+}
+
+// Register before simulation
+mjcb_control = my_control;
+
+// To reset all callbacks to NULL:
+mj_resetCallbacks();
+```
+
+---
+
+## Collision function table
+
+```c
+extern mjfCollision mjCOLLISIONFUNC[mjNGEOMTYPES][mjNGEOMTYPES];
+```
+
+<ResponseField name="mjCOLLISIONFUNC" type="mjfCollision[mjNGEOMTYPES][mjNGEOMTYPES]">
+  Two-dimensional table of pairwise near-phase collision functions, indexed by the geom types of the two colliding objects. Only the upper triangle is used (geom type of the first geom ≤ type of the second). MuJoCo fills this table at startup with its built-in collision routines.
+
+  You can replace individual entries with custom routines to implement custom collision detection for specific geom type pairs. If an entry is `NULL`, the corresponding pair cannot collide in near-phase.
+
+  ```c
+  // Custom sphere-box collision function
+  int my_sphere_box(const mjModel* m, const mjData* d,
+                    mjContact* con, int g1, int g2, mjtNum margin) {
+      // ... custom collision detection code ...
+      // Return number of contacts found (max mjMAXCONPAIR)
+      return 0;
+  }
+
+  // Install for sphere (2) vs box (6) collisions
+  mjCOLLISIONFUNC[mjGEOM_SPHERE][mjGEOM_BOX] = my_sphere_box;
+  ```
+
+  <Warning>
+  Custom collision functions must write at most `mjMAXCONPAIR` (50) contacts into the `con` buffer. Writing more causes undefined behavior. The broadphase mechanism is built-in and cannot be replaced via this table.
+  </Warning>
+</ResponseField>
+
+---
+
+## String constants
+
+Provided for GUI convenience. They map enum values to their English names and can be used to populate menus or debug output.
+
+```c
+extern const char* mjDISABLESTRING[mjNDISABLE];   // mjtDisableBit names
+extern const char* mjENABLESTRING[mjNENABLE];     // mjtEnableBit names
+extern const char* mjTIMERSTRING[mjNTIMER];        // mjtTimer names
+extern const char* mjLABELSTRING[mjNLABEL];        // mjtLabel names
+extern const char* mjFRAMESTRING[mjNFRAME];        // mjtFrame names
+extern const char* mjVISSTRING[mjNVISFLAG][3];     // visualization flag names/defaults
+extern const char* mjRNDSTRING[mjNRNDFLAG][3];     // rendering flag names/defaults
+```
+
+<ResponseField name="mjDISABLESTRING" type="const char*[mjNDISABLE]">
+  Names of the disable bits defined by `mjtDisableBit`. Index corresponds to the bit position (e.g., index 0 is "Constraint", index 4 is "Contact").
+</ResponseField>
+
+<ResponseField name="mjENABLESTRING" type="const char*[mjNENABLE]">
+  Names of the optional feature flags defined by `mjtEnableBit`.
+</ResponseField>
+
+<ResponseField name="mjVISSTRING" type="const char*[mjNVISFLAG][3]">
+  For each visualization flag, three strings: `[0]` flag name, `[1]` default state ("0" or "1"), `[2]` suggested keyboard shortcut character.
+</ResponseField>
+
+<ResponseField name="mjRNDSTRING" type="const char*[mjNRNDFLAG][3]">
+  Same three-string format as `mjVISSTRING` but for OpenGL rendering flags defined by `mjtRndFlag`.
+</ResponseField>
+
+---
+
+## Numeric constants
+
+### Version
+
+| Constant | Value | Description |
+|---|---|---|
+| `mjVERSION_HEADER` | `3007000` | Header version as integer: `(major * 1e6) + (minor * 1e3) + patch`. For version 3.7.0 this is 3007000. Must match the library version returned by `mj_version()`. |
+
+### Engine constants
+
+Defined in `mjmodel.h`:
+
+| Constant | Value | Description |
+|---|---|---|
+| `mjPI` | π | Value of π, used in trigonometric functions and degree-to-radian conversion. |
+| `mjMINVAL` | `1E-15` | Minimum value allowed in any denominator. Smaller values are silently clamped. |
+| `mjMAXVAL` | `1E+10` | Maximum absolute value allowed in `qpos`, `qvel`, `qacc`. Used by `mj_checkPos/Vel/Acc` to detect instability. |
+| `mjMINMU` | `1E-5` | Minimum allowed friction coefficient. Values smaller than this are clamped. |
+| `mjMINIMP` | `0.0001` | Minimum constraint impedance. |
+| `mjMAXIMP` | `0.9999` | Maximum constraint impedance. |
+| `mjMAXCONPAIR` | `50` | Maximum contacts per geom pair. Built-in and custom collision functions must respect this limit. |
+| `mjMAXTREEDEPTH` | `50` | Maximum BVH depth for body and mesh hierarchies. |
+| `mjMAXFLEXNODES` | `27` | Maximum nodes in a trilinear flex element. |
+| `mjMINAWAKE` | `10` | Minimum timesteps a tree must stay awake after being woken. |
+
+### Array size constants
+
+Defined in `mjmodel.h`. These control the fixed-width parameter arrays in `mjModel`:
+
+| Constant | Value | Description |
+|---|---|---|
+| `mjNEQDATA` | 11 | Equality constraint parameters per constraint (`m->eq_data`). |
+| `mjNDYN` | 10 | Actuator dynamics parameters per actuator (`m->actuator_dynprm`). |
+| `mjNGAIN` | 10 | Actuator gain parameters per actuator (`m->actuator_gainprm`). |
+| `mjNBIAS` | 10 | Actuator bias parameters per actuator (`m->actuator_biasprm`). |
+| `mjNREF` | 2 | Solver reference parameters (solref). |
+| `mjNIMP` | 5 | Solver impedance parameters (solimp). |
+| `mjNSOLVER` | 200 | Size of one `d->solver` statistics array. |
+| `mjNISLAND` | 20 | Number of constraint islands with separate solver statistics. |
+
+---
+
+## Usage patterns
+
+### Checking simulation health
+
+```c
+// After mj_step, check for warnings
+for (int i = 0; i < mjNWARNING; i++) {
+    if (d->warning[i].number > 0) {
+        printf("Warning %s raised %d times (last info: %d)\n",
+               mju_warningText(i, 0),
+               d->warning[i].number,
+               d->warning[i].lastinfo);
+        // Reset warning counter
+        d->warning[i].number = 0;
+    }
+}
+```
+
+### Profiling simulation performance
+
+```c
+#include <time.h>
+
+mjtNum my_timer(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6;
+}
+
+// Install timer and run simulation
+mjcb_time = my_timer;
+
+for (int step = 0; step < 1000; step++) {
+    mj_step(m, d);
+}
+
+// Read timing statistics
+printf("Forward dynamics: %.3f ms/call (called %d times)\n",
+       d->timer[mjTIMER_FORWARD].duration / d->timer[mjTIMER_FORWARD].number,
+       d->timer[mjTIMER_FORWARD].number);
+printf("Collision detection: %.3f ms/call\n",
+       d->timer[mjTIMER_POS_COLLISION].duration /
+       d->timer[mjTIMER_POS_COLLISION].number);
+```
+
+### Resetting all callbacks
+
+```c
+// Reset all callback pointers to NULL (default state)
+mj_resetCallbacks();
+```

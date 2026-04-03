@@ -1,0 +1,477 @@
+---
+title: "Python bindings"
+description: "Native Python bindings for MuJoCo, built with pybind11 for direct access to the C API."
+---
+
+MuJoCo ships with native Python bindings developed in C++ using [pybind11](https://pybind11.readthedocs.io/). The Python API mirrors the underlying C API closely, which means the [API reference](/api/functions) applies to both languages. The bindings are distributed as the `mujoco` package on PyPI and require **Python 3.10 or later**.
+
+<Note>
+  Google DeepMind's [dm_control](https://github.com/google-deepmind/dm_control) reinforcement learning library depends on the `mujoco` package and continues to be supported. If you are migrating from `mujoco-py`, see the [migration notes](#mujoco-py-migration) below.
+</Note>
+
+## Installation
+
+<Steps>
+  <Step title="Install via PyPI">
+    ```bash
+    pip install mujoco
+    ```
+
+    A copy of the MuJoCo shared library is bundled with the package. You do **not** need to download or install it separately.
+  </Step>
+  <Step title="Verify the installation">
+    ```python
+    import mujoco
+    print(mujoco.__version__)
+    ```
+  </Step>
+</Steps>
+
+---
+
+## Loading a model
+
+`mujoco.MjModel` has no direct Python constructor. Instead, three static factory methods are provided:
+
+| Method | Description |
+|---|---|
+| `MjModel.from_xml_string(xml, assets={})` | Load from an XML string |
+| `MjModel.from_xml_path(path, assets={})` | Load from an XML or MJB file path |
+| `MjModel.from_binary_path(path, assets={})` | Load from a compiled binary `.mjb` file |
+
+All three methods accept an optional `assets` dictionary that maps asset filenames to their raw bytes, providing a virtual filesystem for resolving asset references.
+
+```python
+import mujoco
+
+XML = r"""
+<mujoco>
+  <worldbody>
+    <body name="ball">
+      <freejoint/>
+      <geom type="sphere" size=".1" mass="1"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+
+# Load from XML string
+model = mujoco.MjModel.from_xml_string(XML)
+
+# Load from file
+# model = mujoco.MjModel.from_xml_path('/path/to/model.xml')
+
+# Load with bundled assets (e.g., a mesh file)
+# ASSETS = {'gizmo.stl': open('/path/to/gizmo.stl', 'rb').read()}
+# model = mujoco.MjModel.from_xml_string(xml_with_mesh, ASSETS)
+```
+
+---
+
+## MjData: construction and copying
+
+`mujoco.MjData` holds all runtime state for a model. Construct it by passing a compiled `MjModel`:
+
+```python
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+```
+
+Because MuJoCo functions modify struct fields **in place**, you must copy arrays explicitly when logging or storing values:
+
+```python
+# Correct: .copy() captures the value at this moment in time
+positions.append(data.body('ball').xpos.copy())
+
+# Wrong: appends a view that will reflect future mj_step changes
+positions.append(data.body('ball').xpos)
+```
+
+---
+
+## Core simulation functions
+
+MuJoCo's main simulation pipeline is exposed as top-level functions under the `mujoco` module.
+
+```python
+import mujoco
+
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+# Advance physics by one timestep (calls fwd kinematics + dynamics)
+mujoco.mj_step(model, data)
+
+# Compute forward kinematics and dynamics without advancing time
+mujoco.mj_forward(model, data)
+
+# Compute inverse dynamics (requires qfrc_applied or qvel set)
+mujoco.mj_inverse(model, data)
+```
+
+`mj_step` accepts an optional `nstep` argument to step multiple times without re-acquiring the Python GIL between iterations — useful in tight loops:
+
+```python
+# Steps 20 times without GIL re-acquisition between steps
+mujoco.mj_step(model, data, nstep=20)
+```
+
+<Tip>
+  The Python bindings release the GIL before calling any underlying MuJoCo C function. This enables thread-based parallelism for concurrent MuJoCo calls.
+</Tip>
+
+---
+
+## Accessing simulation state
+
+After `mj_step` or `mj_forward`, read simulation state directly from `MjData` fields. All arrays are NumPy views into the underlying C memory.
+
+```python
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+mujoco.mj_step(model, data)
+
+# Generalized positions and velocities
+print(data.qpos)        # shape (nq,)
+print(data.qvel)        # shape (nv,)
+
+# Applied controls
+data.ctrl[:] = 0.0      # shape (nu,)  — set all actuator controls to zero
+
+# Sensor readings (after mj_forward or mj_step)
+print(data.sensordata)  # shape (nsensordata,)
+
+# Current simulation time
+print(data.time)
+```
+
+<Warning>
+  `data.qpos`, `data.qvel`, etc. are views into raw C memory. If you store a reference and then call `mj_step`, the stored reference will reflect the updated values. Call `.copy()` to take a snapshot.
+</Warning>
+
+---
+
+## Named access
+
+MuJoCo models use numeric IDs internally. The Python bindings expose a **named access** API on both `MjModel` and `MjData` so you can look up entities by name with O(1) performance.
+
+```python
+import mujoco
+
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+# Access model properties by name
+body_id = model.body('torso').id
+geom_rgba = model.geom('shell').rgba      # NumPy view, length 4
+
+# Access data fields for a named joint
+jnt_qposadr = model.joint('left_hip').qposadr
+qpos_for_joint = data.joint('left_hip').qpos   # length depends on joint type
+qvel_for_joint = data.joint('left_hip').qvel
+
+# Named access on data
+xpos = data.body('torso').xpos.copy()     # Cartesian position, shape (3,)
+```
+
+Named access categories available on `MjModel` and `MjData` include: `body`, `joint` (alias `jnt`), `geom`, `site`, `camera` (alias `cam`), `light`, `mesh`, `texture` (alias `tex`), `material` (alias `mat`), `actuator`, `sensor`, `tendon` (alias `ten`), `equality` (alias `eq`), `keyframe` (alias `key`), and more.
+
+---
+
+## Interactive viewer
+
+The `mujoco.viewer` module provides an interactive GUI based on the same codebase as the `simulate` binary. Three modes are supported:
+
+<Tabs>
+  <Tab title="Passive viewer (non-blocking)">
+    `viewer.launch_passive` returns immediately and lets your script drive the physics loop. Call `viewer.sync()` to push state changes to the GUI.
+
+    ```python
+    import time
+    import mujoco
+    import mujoco.viewer
+
+    model = mujoco.MjModel.from_xml_path('/path/to/model.xml')
+    data = mujoco.MjData(model)
+
+    with mujoco.viewer.launch_passive(model, data) as viewer:
+        start = time.time()
+        while viewer.is_running() and time.time() - start < 30:
+            step_start = time.time()
+
+            mujoco.mj_step(model, data)
+
+            # Modify viewer options while holding the lock
+            with viewer.lock():
+                viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_CONTACTPOINT] = int(data.time % 2)
+
+            # Push physics state to the GUI
+            viewer.sync()
+
+            # Rudimentary real-time pacing
+            time_until_next = model.opt.timestep - (time.time() - step_start)
+            if time_until_next > 0:
+                time.sleep(time_until_next)
+    ```
+
+    <Warning>
+      On macOS, `launch_passive` requires that the script is run with the `mjpython` launcher (installed alongside the `mujoco` package) instead of the regular `python` command. Example: `mjpython my_script.py`.
+    </Warning>
+  </Tab>
+  <Tab title="Managed viewer (blocking)">
+    `viewer.launch` blocks your script and hands control to the viewer's physics loop. This is the right choice when control logic is implemented as MuJoCo engine plugins or physics callbacks.
+
+    ```python
+    import mujoco
+    import mujoco.viewer
+
+    model = mujoco.MjModel.from_xml_path('/path/to/model.xml')
+    data = mujoco.MjData(model)
+
+    # Blocks until the viewer window is closed
+    mujoco.viewer.launch(model, data)
+    ```
+  </Tab>
+  <Tab title="Standalone app">
+    The `mujoco.viewer` module can be invoked directly from the command line:
+
+    ```bash
+    # Open an empty session — drag-and-drop an MJCF to load
+    python -m mujoco.viewer
+
+    # Load a model directly
+    python -m mujoco.viewer --mjcf=/path/to/model.xml
+    ```
+  </Tab>
+</Tabs>
+
+### Passive viewer handle attributes
+
+The handle returned by `launch_passive` exposes:
+
+| Attribute / method | Description |
+|---|---|
+| `viewer.sync(state_only=False)` | Sync physics state to GUI; transfer GUI inputs back |
+| `viewer.lock()` | Context manager mutex — hold while modifying model/data |
+| `viewer.is_running()` | `True` if the window is open |
+| `viewer.close()` | Programmatically close the viewer |
+| `viewer.cam`, `viewer.opt`, `viewer.pert` | `mjvCamera`, `mjvOption`, `mjvPerturb` structs |
+| `viewer.user_scn` | `mjvScene` for custom visualization geoms |
+
+```python
+import itertools
+import numpy as np
+import mujoco
+import mujoco.viewer
+
+with mujoco.viewer.launch_passive(model, data) as viewer:
+    # Enable wireframe rendering
+    viewer.user_scn.flags[mujoco.mjtRndFlag.mjRND_WIREFRAME] = 1
+    viewer.sync()
+
+    while viewer.is_running():
+        mujoco.mj_step(model, data)
+        viewer.sync()
+```
+
+---
+
+## Off-screen rendering
+
+Use `mujoco.Renderer` for headless, off-screen image generation. No display is required.
+
+```python
+import mujoco
+
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+
+mujoco.mj_forward(model, data)
+
+# Create a renderer (height x width in pixels)
+renderer = mujoco.Renderer(model, height=480, width=640)
+
+# Update the renderer's scene from the current data
+renderer.update_scene(data)
+
+# Render returns a NumPy array of shape (height, width, 3), dtype uint8
+pixels = renderer.render()
+```
+
+<Tip>
+  To render from a specific camera defined in your MJCF, pass the camera name to `update_scene`: `renderer.update_scene(data, camera='front_cam')`.
+</Tip>
+
+---
+
+## Physics callbacks
+
+MuJoCo allows custom callbacks to modify its computation pipeline. Each `mjcb_foo` callback can be set, retrieved, or cleared through the Python bindings:
+
+```python
+import mujoco
+
+# Custom control callback — called by mj_step during the actuation phase
+def my_controller(model, data):
+    # Apply a simple proportional torque to the first actuator
+    data.ctrl[0] = -0.1 * data.qpos[0]
+
+mujoco.set_mjcb_control(my_controller)
+
+# Run the simulation; my_controller is called internally by mj_step
+model = mujoco.MjModel.from_xml_string(XML)
+data = mujoco.MjData(model)
+for _ in range(100):
+    mujoco.mj_step(model, data)
+
+# Remove the callback
+mujoco.set_mjcb_control(None)
+```
+
+Available callbacks: `mjcb_control`, `mjcb_sensor`, `mjcb_passive`, `mjcb_contactfilter`, and others listed in `mujoco.h`.
+
+<Warning>
+  Python callbacks incur a GIL acquisition on every call. Because callbacks are triggered multiple times per step, this can be a significant performance penalty. For production workloads, implement callbacks in a native library and pass the C function pointer via `ctypes`.
+</Warning>
+
+---
+
+## mjSpec: programmatic model creation
+
+The `mujoco.MjSpec` class wraps the `mjSpec` C struct and provides a Python API for building and modifying models programmatically without writing XML.
+
+### Constructing a spec
+
+<Tabs>
+  <Tab title="Empty spec">
+    ```python
+    import mujoco
+
+    spec = mujoco.MjSpec()
+    spec.modelname = "my_robot"
+    ```
+  </Tab>
+  <Tab title="From XML string">
+    ```python
+    spec = mujoco.MjSpec.from_string(xml_string)
+    ```
+  </Tab>
+  <Tab title="From XML file">
+    ```python
+    spec = mujoco.MjSpec.from_file('/path/to/model.xml')
+    ```
+  </Tab>
+</Tabs>
+
+### Building a model
+
+```python
+import mujoco
+
+spec = mujoco.MjSpec()
+spec.modelname = "my model"
+
+# Add a body to the world body
+body = spec.worldbody.add_body(
+    pos=[1, 2, 3],
+    quat=[0, 1, 0, 0],
+)
+
+# Add a sphere geom to the body
+geom = body.add_geom(
+    name='my_geom',
+    type=mujoco.mjtGeom.mjGEOM_SPHERE,
+    size=[1, 0, 0],
+    rgba=[1, 0, 0, 1],
+)
+
+# Add a hinge joint
+joint = body.add_joint(
+    name='hinge',
+    type=mujoco.mjtJoint.mjJNT_HINGE,
+    axis=[0, 0, 1],
+)
+
+# Compile to MjModel + MjData
+model = spec.compile()
+data = mujoco.MjData(model)
+```
+
+### Saving to XML
+
+```python
+print(spec.to_xml())
+```
+
+```xml
+<mujoco model="my model">
+  <compiler angle="radian"/>
+  <worldbody>
+    <body pos="1 2 3" quat="0 1 0 0">
+      <geom name="my_geom" size="1" rgba="1 0 0 1"/>
+    </body>
+  </worldbody>
+</mujoco>
+```
+
+### Attaching sub-specs
+
+Multiple specs can be composed using attachments. This is useful for building modular robots from reusable components:
+
+```python
+import mujoco
+
+parent = mujoco.MjSpec()
+child = mujoco.MjSpec()
+
+child_body = child.worldbody.add_body(name='gripper_base')
+
+# Attach the child body to a frame in the parent
+frame = parent.worldbody.add_frame()
+body_ref = frame.attach_body(child_body, prefix='gripper-', suffix='')
+
+model = parent.compile()
+```
+
+### Convenience methods
+
+| Feature | Example |
+|---|---|
+| Named lookup | `spec.geom('my_geom')` → `mjsGeom` or `None` |
+| Element lists | `spec.geoms`, `spec.joints`, `spec.bodies`, … |
+| Delete element | `spec.delete(spec.geom('my_geom'))` |
+| Recursive search | `body.find_all('site')` |
+| Mesh creation | `mesh.make_cone(nedge=5, radius=1)` |
+| Serialize to zip | `spec.to_zip('model.zip')` |
+| Load from zip | `mujoco.MjSpec.from_zip('model.zip')` |
+
+### Binding to compiled model/data
+
+After compiling, you can bind `mjsElement` objects directly to `MjModel`/`MjData` to read runtime values without going through named access:
+
+```python
+# Get Cartesian XY positions for all geoms whose name contains 'torso'
+torsos = [data.bind(geom) for geom in spec.geoms if 'torso' in geom.name]
+pos_x = [t.xpos[0] for t in torsos]
+pos_y = [t.xpos[1] for t in torsos]
+```
+
+---
+
+## mujoco-py migration
+
+The table below maps common `mujoco-py` patterns to the native `mujoco` package.
+
+| `mujoco-py` | `mujoco` equivalent |
+|---|---|
+| `mujoco_py.load_model_from_xml(xml)` | `mujoco.MjModel.from_xml_string(xml)` + `mujoco.MjData(model)` |
+| `sim.reset()` | `mujoco.mj_resetData(model, data)` |
+| `sim.forward()` | `mujoco.mj_forward(model, data)` |
+| `sim.step()` | `mujoco.mj_step(model, data)` |
+| `sim.model.body_name2id('torso')` | `model.body('torso').id` |
+| `sim.model.get_joint_qvel_addr(name)` | `model.joint(name).qposadr` |
+| `sim.save(fstream, 'xml')` | `mujoco.mj_saveLastXML(fname)` |

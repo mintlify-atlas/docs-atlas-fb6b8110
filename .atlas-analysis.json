@@ -1,0 +1,113 @@
+{
+  "projectType": "sdk-library",
+  "projectName": "MuJoCo",
+  "projectDescription": "A high-performance physics simulation library for robotics, biomechanics, and machine learning research, with C/C++, Python, and JAX APIs.",
+  "theme": "palm",
+  "primaryColor": "#235aa8",
+  "lightColor": "#e0eff6",
+  "darkColor": "#7092c1",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Getting Started",
+            "pages": [
+              "introduction",
+              "installation",
+              "quickstart"
+            ]
+          },
+          {
+            "group": "Concepts",
+            "pages": [
+              "concepts/overview",
+              "concepts/modeling",
+              "concepts/computation"
+            ]
+          },
+          {
+            "group": "Programming Guide",
+            "pages": [
+              "programming/simulation",
+              "programming/model-editing",
+              "programming/visualization",
+              "programming/extensions"
+            ]
+          },
+          {
+            "group": "Integrations",
+            "pages": [
+              "integrations/python",
+              "integrations/mjx",
+              "integrations/unity"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "C API",
+            "pages": [
+              "api/functions",
+              "api/types",
+              "api/globals"
+            ]
+          },
+          {
+            "group": "Python API",
+            "pages": [
+              "api/python-bindings",
+              "api/python-mjx"
+            ]
+          },
+          {
+            "group": "Model Format",
+            "pages": [
+              "api/xml-reference",
+              "api/xml-schema"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Generalized coordinates combined with modern convex optimization-based contact dynamics",
+    "MJCF XML modeling language with a powerful default settings mechanism",
+    "Python bindings (pip install mujoco) with full C API parity",
+    "MuJoCo XLA (MJX) — JAX re-implementation for GPU/TPU acceleration and differentiable physics",
+    "Interactive 3D visualizer with OpenGL rendering, shadows, and real-time perturbations",
+    "Flexible actuator model supporting motors, muscles, PD controllers, hydraulic cylinders",
+    "Engine plugin system for custom sensors, actuators, and collision routines",
+    "Deformable objects (flex) for ropes, cloth, and soft-body simulation",
+    "Multi-threading support for parallel sampling and finite differences",
+    "C# bindings and Unity game engine plug-in"
+  ],
+  "publicApiSurface": [
+    "mj_loadXML(filename, vfs, error, error_sz) -> mjModel*",
+    "mj_makeData(m) -> mjData*",
+    "mj_step(m, d)",
+    "mj_forward(m, d)",
+    "mj_inverse(m, d)",
+    "mj_resetData(m, d)",
+    "mj_deleteModel(m)",
+    "mj_deleteData(d)",
+    "mj_compile(spec, vfs) -> mjModel*",
+    "mjModel (C struct — model description)",
+    "mjData (C struct — simulation state and workspace)",
+    "mjSpec (C struct — high-level model for programmatic editing)",
+    "mujoco.MjModel.from_xml_string(xml) [Python]",
+    "mujoco.MjData(model) [Python]",
+    "mujoco.mj_step(model, data) [Python]",
+    "mujoco.viewer.launch(model, data) [Python]",
+    "mjx.put_model(model) [JAX/MJX]",
+    "mjx.make_data(model) [JAX/MJX]",
+    "mjx.step(model, data) [JAX/MJX]",
+    "mjpPlugin (struct for engine plugins)",
+    "mjtNum, mjtByte, mjtWarning (core types)"
+  ]
+}

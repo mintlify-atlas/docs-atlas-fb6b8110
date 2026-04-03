@@ -1,0 +1,315 @@
+---
+title: "Computation"
+description: "Forward dynamics pipeline, contact dynamics, constraint types, integrators, solvers, and inverse dynamics in MuJoCo."
+---
+
+MuJoCo computes both forward and inverse dynamics in continuous time. The framework is based on generalized coordinates with a convex optimization approach to contacts and other constraints. This chapter summarizes the key computational stages and the algorithms behind them.
+
+## General framework
+
+The equations of motion in continuous time are:
+
+```
+M dv/dt + c = τ + Jᵀ f
+```
+
+Where:
+- `M(q)` — joint-space inertia matrix (always invertible)
+- `c(q, v)` — bias force (Coriolis, centrifugal, gravitational)
+- `τ` — applied force (passive, actuation, user-specified external)
+- `J(q)` — constraint Jacobian
+- `f` — constraint force
+- `q` — joint positions (`mjData.qpos`), `v` — joint velocities (`mjData.qvel`)
+
+Once the constraint force `f` is known, forward and inverse dynamics reduce to:
+
+```
+Forward:  dv/dt = M⁻¹ (τ + Jᵀ f − c)
+Inverse:  τ     = M dv/dt + c − Jᵀ f
+```
+
+The inertia matrix is computed using the **Composite Rigid-Body (CRB)** algorithm and factored using a sparse `LᵀDL` decomposition that preserves the sparsity structure of the kinematic tree. Bias forces are computed using the **Recursive Newton-Euler (RNE)** algorithm.
+
+## Forward dynamics pipeline
+
+The top-level function `mj_step` advances the simulation state by one time step by executing the following pipeline stages:
+
+<Steps>
+  <Step title="Divergence check">
+    Check positions and velocities for invalid or unacceptably large values indicating divergence. If detected, the state is automatically reset and `mjWARN_BADQACC` is raised.
+    
+    *Functions:* `mj_checkPos`, `mj_checkVel`
+  </Step>
+  <Step title="Forward kinematics">
+    Compute global positions and orientations of all bodies, geoms, sites, cameras, and lights. Normalize all quaternions.
+    
+    *Functions:* `mj_kinematics`, `mj_camLight`
+  </Step>
+  <Step title="Body inertias and joint axes">
+    Compute body inertias and joint axes in global frames centered at subtree centers of mass.
+    
+    *Function:* `mj_comPos`
+  </Step>
+  <Step title="Flex objects">
+    Compute quantities related to deformable flex objects (edge lengths, element shapes).
+    
+    *Function:* `mj_flex`
+  </Step>
+  <Step title="Tendon geometry">
+    Compute tendon lengths and moment arms, including minimal-length path computation for spatial tendons wrapping around geoms.
+    
+    *Function:* `mj_tendon`
+  </Step>
+  <Step title="Inertia matrix">
+    Compute composite rigid-body inertias and assemble the joint-space inertia matrix `M`. Then compute its sparse factorization.
+    
+    *Functions:* `mj_makeM`, `mj_factorM`
+  </Step>
+  <Step title="Collision detection">
+    Construct the list of active contacts via broad-phase (sweep-and-prune + bounding volume hierarchy) and near-phase (primitive or GJK/EPA-based convex) collision detection.
+    
+    *Function:* `mj_collision`
+  </Step>
+  <Step title="Constraint Jacobian and islands">
+    Construct the constraint Jacobian `J`, compute constraint residuals, and perform constraint island discovery for block-diagonal solving and potential multi-threading.
+    
+    *Function:* `mj_makeConstraint`
+  </Step>
+  <Step title="Actuator geometry">
+    Compute actuator lengths and moment arms from the transmission definitions.
+    
+    *Function:* `mj_transmission`
+  </Step>
+  <Step title="Constraint solver matrices">
+    Compute the matrices and vectors needed by the constraint solvers: the inverse inertia in constraint space `A = J M⁻¹ Jᵀ` and the unconstrained constraint-space acceleration.
+    
+    *Function:* `mj_projectConstraint`
+  </Step>
+  <Step title="Position-dependent sensors and energy">
+    Compute sensor data that depends only on position. Optionally compute potential energy.
+    
+    *Function:* `mj_sensorPos`, `mj_energyPos`
+  </Step>
+  <Step title="Velocity-dependent quantities">
+    Compute tendon, flex edge, and actuator velocities; body velocities and joint axis rates; passive forces (spring-dampers, fluid forces); reference constraint acceleration; and Coriolis/centrifugal/gravitational bias force.
+    
+    *Functions:* `mj_fwdVelocity`, `mj_comVel`, `mj_passive`, `mj_referenceConstraint`, `mj_rne`
+  </Step>
+  <Step title="Control callback">
+    Invoke the user-defined control callback `mjcb_control` if defined. This is where controllers write `mjData.ctrl`.
+  </Step>
+  <Step title="Actuator forces and acceleration">
+    Compute actuator forces and activation dynamics. Then compute the joint acceleration from all forces except the (still unknown) constraint forces.
+    
+    *Functions:* `mj_fwdActuation`, `mj_fwdAcceleration`
+  </Step>
+  <Step title="Constraint solver">
+    Compute the constraint forces with the selected solver and update `mjData.qacc` to account for them. This is the main output of forward dynamics.
+    
+    *Function:* `mj_fwdConstraint`
+  </Step>
+  <Step title="Force/acceleration sensors and divergence check">
+    Compute sensor data that depends on force and acceleration. Check accelerations for divergence. Optionally compare forward and inverse dynamics to diagnose solver convergence.
+    
+    *Functions:* `mj_sensorAcc`, `mj_checkAcc`, `mj_compareFwdInv`
+  </Step>
+  <Step title="State integration">
+    Advance the simulation state by one time step using the selected integrator. Runge-Kutta repeats stages 2–23 three additional times before integrating.
+    
+    *Functions:* `mj_Euler`, `mj_RungeKutta`, `mj_implicit`
+  </Step>
+</Steps>
+
+<Note>
+`mj_step` covers all 26 stages. `mj_forward` covers only stages 2–23 (continuous-time forward dynamics, ending with `mjData.qacc`). `mj_step1` covers stages 1–19 and `mj_step2` covers stages 20–26 — useful for writing controllers that depend only on position- and velocity-derived quantities.
+</Note>
+
+## Contact dynamics: convex optimization vs. LCP
+
+Traditional contact dynamics are formulated as a linear or non-linear complementarity problem (LCP or NCP), both of which are NP-hard. MuJoCo uses a fundamentally different approach: the contact forces are defined as the unique solution to a **convex optimization problem** derived from a generalization of the Gauss principle of least constraint.
+
+The key properties of MuJoCo's contact model:
+
+- **Soft contacts** — contacts have inherent softness parameterized by `solref` (reference acceleration, stiffness, damping) and `solimp` (impedance). Pushing harder against a constraint always results in larger acceleration, making inverse dynamics uniquely defined.
+- **Uniquely-defined inverse** — because the forward problem is strictly convex, its inverse exists analytically, enabling data analysis and trajectory optimization.
+- **Continuous-time formulation** — defined in terms of forces and accelerations, not impulses. Compatible with high-order numerical integrators and well-defined backward in time.
+- **Analytically invertible** — inverse dynamics decomposes into independent per-constraint optimization problems solvable analytically, at negligible extra cost after forward dynamics.
+
+The dual optimization problem over constraint forces `f` is:
+
+```
+f = argmin_λ  ½ λᵀ (A + R) λ + λᵀ (a_unconstrained − a_reference)
+    subject to λ ∈ Ω
+```
+
+Where `R` (diagonal regularizer) controls constraint softness (impedance), `a_reference` stabilizes constraints via a spring-damper model, and `Ω` encodes the friction cone and box constraints.
+
+<Note>
+Because the contact model is inherently soft, gradual contact slip cannot be fully suppressed without sacrificing the convex formulation. To reduce slip, increase constraint impedance (the first two elements of `solimp`) and consider the Newton solver. Do not confuse soft-model slip with insufficient friction coefficients.
+</Note>
+
+## Constraint types
+
+MuJoCo processes four types of constraints uniformly through the constraint solver, ordered in the constraint Jacobian as: equality → friction loss → limits → contacts.
+
+### Equality
+
+Equality constraints enforce `r(q) = 0` for a differentiable residual function. Five subtypes:
+
+| Type | Dimension | Description |
+|------|-----------|-------------|
+| `connect` | 3 | Ball joint outside the kinematic tree; connects two bodies at a point |
+| `weld` | 6 | Fully constrains relative position and orientation of two bodies |
+| `joint` | 1 | Locks a scalar joint or couples two joints via quartic polynomial |
+| `tendon` | 1 | Constrains tendon length or couples two tendons via polynomial |
+| flex | variable | Constrains flex edge lengths to their initial values |
+
+### Friction loss (dry friction)
+
+Friction loss (also called static or dry friction) acts preemptively before motion onset. It is modeled as an upper bound on the absolute force value rather than as a velocity-dependent force. Applicable to scalar and ball joints, free joints, and tendons.
+
+### Limits
+
+Joint and tendon limits are inequality constraints (unilateral). The constraint residual is the distance to the closer limit, positive when not yet reached. Limits become active when the distance falls below the `margin` parameter and are handled as frictionless contacts by the solver.
+
+### Contacts
+
+Contact constraints are the most elaborate. Each contact is characterized by:
+
+| Parameter | Description |
+|-----------|-------------|
+| `condim` | Contact force dimensionality: 1 (frictionless), 3 (frictional), 4 (+ torsional friction), 6 (+ rolling friction) |
+| `friction` | Vector of friction coefficients of length `condim − 1` |
+| `margin` | Distance threshold for including a contact in the active set |
+| `gap` | Additional threshold below which contact forces are generated |
+| `solref` / `solimp` | Solver parameters controlling stiffness, damping, and impedance |
+
+MuJoCo supports both **elliptic** and **pyramidal** friction cones. The friction cone type is determined by the solver choice.
+
+## Integrators
+
+MuJoCo supports four numerical integrators for advancing the simulation state from `t` to `t + h`.
+
+<Tabs>
+  <Tab title="Euler (semi-implicit)">
+    The standard semi-implicit Euler method with implicit joint damping. For this method, the derivative matrix `D` includes only joint damping terms, so the modified inertia `M̂ = M − hD` is symmetric and can be factored with Cholesky.
+
+    ```
+    v_{t+h} = v_t + h â_t
+    q_{t+h} = q_t + h v_{t+h}    (uses updated velocity)
+    ```
+
+    Use for compatibility with older models. Numerically equivalent to semi-implicit Euler when no joint damping is present.
+  </Tab>
+  <Tab title="implicitfast (recommended)">
+    Implicit-in-velocity Euler excluding Coriolis/centripetal forces. The derivative matrix `D` includes derivatives of all velocity-dependent forces except the RNE algorithm output (Coriolis and centrifugal). The matrix is symmetrized to allow `LᵀL` factorization, making it nearly as fast as Euler.
+
+    **This is the recommended integrator for most models.** It provides increased stability over Euler with similar computational cost.
+  </Tab>
+  <Tab title="implicit">
+    Full implicit-in-velocity Euler including Coriolis and centripetal forces. Uses `LU` factorization instead of Cholesky because `D` is not symmetric. Most beneficial for models with free objects with asymmetric inertia spinning at high velocity.
+
+    Use when `implicitfast` is insufficient — for example, a spinning gyroscope or rapidly rotating asymmetric body.
+  </Tab>
+  <Tab title="RK4">
+    Fixed-step 4th-order Runge-Kutta. Repeats the forward dynamics computation 4 times per time step. Best for energy-conserving or nearly energy-conserving systems such as complex pendula.
+
+    ```
+    k1 = f(t,   y)
+    k2 = f(t+h/2, y + h/2·k1)
+    k3 = f(t+h/2, y + h/2·k2)
+    k4 = f(t+h,   y + h·k3)
+    y_{t+h} = y_t + h/6 (k1 + 2k2 + 2k3 + k4)
+    ```
+
+    Note: `mj_step1` / `mj_step2` does not support RK4.
+  </Tab>
+</Tabs>
+
+<Tip>
+The time step is the single most important tuning parameter. Too large and the simulation becomes unstable; too small and CPU time is wasted. Find the largest stable time step for your model, then select the integrator. `implicitfast` is the best default choice.
+</Tip>
+
+## Solver options
+
+The constraint solver is selected via `mjModel.opt.solver`. Three algorithms are available:
+
+### Newton (default)
+
+Exact Newton's method applied to the reduced primal problem over accelerations. Uses analytical second-order derivatives and Cholesky factorization of the Hessian. Line search uses Newton's method in one dimension with analytical second derivatives. Generally the best solver in both accuracy and convergence speed.
+
+Uses **elliptic friction cones**.
+
+### CG (conjugate gradient)
+
+Non-linear conjugate gradient method with the Polak-Ribière-Plus formula. Exact line search using Newton's method in one dimension. Higher-order convergence than PGS. Useful for problems where Newton's Hessian factorization is expensive.
+
+Uses **elliptic friction cones**.
+
+### PGS (projected Gauss-Seidel)
+
+The most common algorithm in physics simulators, working on the dual problem (over constraint forces). Each sweep optimizes one scalar component at a time, setting it to its optimal value given all others. First-order convergence but makes rapid progress in a few iterations.
+
+Uses **pyramidal friction cones**. Each PGS sweep has the computational complexity of one matrix-vector multiplication.
+
+<Note>
+PGS was previously the default solver in MuJoCo but has been superseded by Newton, which is strictly better in practice. PGS also does not yet support constraint island solving.
+</Note>
+
+## Reconfigurable pipeline
+
+MuJoCo's pipeline is fully reconfigurable via bit flags in `mjModel.opt.disableflags` and `mjModel.opt.enableflags`. This allows selective stages to be skipped or optional stages to be enabled without code changes.
+
+Common `disableflags` options include disabling gravity, contact detection, passive forces, actuation, Euler damping, or sleeping. Common `enableflags` options include enabling energy computation, forward/inverse comparison, constraint islands, and sleeping.
+
+```c
+// Disable gravity for a test
+m->opt.disableflags |= mjDSBL_GRAVITY;
+
+// Enable forward/inverse comparison
+m->opt.enableflags |= mjENBL_FWDINV;
+```
+
+Many lower-level functions can also be called directly, and user-defined callbacks can implement:
+- Custom force fields (`mjcb_passive`)
+- Custom actuators (`mjcb_act_gain`, `mjcb_act_bias`, `mjcb_act_dyn`)
+- Custom collision routines (`mjCOLLISIONFUNC`)
+- Custom controllers (`mjcb_control`)
+
+## Inverse dynamics
+
+The top-level function `mj_inverse` computes inverse dynamics: given positions, velocities, and accelerations `(q, v, dv/dt)`, it recovers the applied forces `τ` and the constraint forces `f`.
+
+Unlike forward dynamics, the inverse dynamics **does not use a numerical solver**. Because MuJoCo's contact model has a uniquely-defined inverse, the inverse problem decomposes into independent scalar optimization problems over individual constraint forces, all solvable analytically. This makes inverse dynamics almost free after the forward pipeline has already computed the necessary quantities.
+
+The main output is `mjData.qfrc_inverse` — the sum of external and actuation forces consistent with the given motion.
+
+**Key applications of inverse dynamics:**
+- System identification (recovering model parameters from observed trajectories)
+- Data analysis (computing joint torques from motion capture data)
+- Space-time optimization and direct collocation (treating positions as the optimization variable)
+- Computing torque feeds-forward for controllers
+
+<Note>
+When `mjModel.opt.enableflags` has `mjENBL_FWDINV` set, MuJoCo automatically compares forward and inverse dynamics at the end of each `mj_step` and stores the discrepancy in `mjData.solver_fwdinv`. Large discrepancies indicate that the forward solver is not converging well — consider more solver iterations or a smaller time step.
+</Note>
+
+### Inverse dynamics pipeline
+
+`mj_inverse` executes forward kinematics, computes inertia, tendon geometry, actuator geometry, collision detection, and constraint Jacobian construction identically to the forward pipeline, then:
+
+1. Computes body velocities and passive forces.
+2. Computes the reference constraint acceleration.
+3. Optionally converts input accelerations from discrete to continuous time (if `invdiscrete` flag is set).
+4. Computes constraint forces analytically (no numerical solver).
+5. Computes unconstrained inverse dynamics via `M dv/dt + c`.
+6. Combines results into `mjData.qfrc_inverse`.
+
+### Finite-difference Jacobians
+
+Two functions compute dynamics Jacobians efficiently using MuJoCo's reconfigurable pipeline:
+
+- `mjd_transitionFD` — state-transition and control-transition Jacobians for discrete-time forward dynamics (`mj_step`). Useful for LQR, iLQR, and model-predictive control.
+- `mjd_inverseFD` — Jacobians of continuous or discrete-time inverse dynamics (`mj_inverse`). Useful for trajectory optimization and system identification.
+
+Both functions avoid recomputing position- and velocity-dependent quantities when differencing with respect to controls, and handle quaternion normalization, warmstart accelerations, and control clamping correctly.

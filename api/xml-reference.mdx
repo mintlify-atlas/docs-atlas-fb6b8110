@@ -1,0 +1,719 @@
+---
+title: "XML Reference"
+description: "Complete reference for the MJCF XML modeling language — element hierarchy, attributes, actuator shorthands, sensors, and a full example model."
+---
+
+MJCF (MuJoCo Format) is the native XML modeling language for MuJoCo. All information is stored in XML elements and attributes; text content within elements is ignored by the parser.
+
+<Note>
+  Sections in MJCF are optional and can be repeated to facilitate model merging via the `<include>` meta-element. Attribute order within an element is arbitrary. Child element order within a parent is also arbitrary, with four exceptions: joint order within a body, spatial tendon waypoint order, repeated section order (last value wins), and actuator shorthand order within a defaults class.
+</Note>
+
+---
+
+## Top-level elements
+
+Every MJCF file has exactly one root element `<mujoco>`. All other sections are optional children.
+
+### `<mujoco>`
+
+```xml
+<mujoco model="my_robot">
+  <!-- all other sections are children of this element -->
+</mujoco>
+```
+
+| Attribute | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `model` | string | `"MuJoCo Model"` | Human-readable model name, stored in `MjModel` |
+
+---
+
+### `<compiler>`
+
+Controls how the model is compiled. Settings here are processed at compile time and do not appear in `MjModel`.
+
+```xml
+<compiler
+  angle="degree"
+  inertiafromgeom="false"
+  autolimits="true"
+  meshdir="meshes/"
+  texturedir="textures/"
+/>
+```
+
+| Attribute | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `angle` | `[radian, degree]` | `"degree"` | Unit for angle attributes throughout the model |
+| `inertiafromgeom` | `[false, true, auto]` | `"auto"` | Whether to infer body inertia from geoms |
+| `autolimits` | bool | `"false"` | Auto-enable `limited` when `range` is specified |
+| `meshdir` | string | `""` | Directory for resolving mesh files |
+| `texturedir` | string | `""` | Directory for resolving texture files |
+| `coordinate` | `[local, global]` | `"local"` | Interpretation of frame positions |
+| `eulerseq` | string | `"xyz"` | Euler angle sequence (e.g. `"xyz"`, `"zyx"`) |
+| `fusestatic` | bool | `"false"` | Fuse static bodies into their parent |
+| `convexhull` | bool | `"true"` | Compute convex hull for mesh geoms |
+
+---
+
+### `<option>`
+
+Physics simulation options. These correspond to `mjModel.opt` (`MjOption`).
+
+```xml
+<option
+  timestep="0.002"
+  gravity="0 0 -9.81"
+  integrator="RK4"
+  solver="Newton"
+  iterations="100"
+  tolerance="1e-8"
+/>
+```
+
+| Attribute | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `timestep` | real | `0.002` | Simulation timestep in seconds |
+| `gravity` | real(3) | `0 0 -9.81` | Gravitational acceleration vector |
+| `wind` | real(3) | `0 0 0` | Wind velocity for fluid dynamics |
+| `magnetic` | real(3) | `0 -0.5 0` | Magnetic flux density (for magnetometer sensors) |
+| `density` | real | `0` | Fluid density (0 = disabled) |
+| `viscosity` | real | `0` | Fluid dynamic viscosity (0 = disabled) |
+| `integrator` | `[Euler, RK4, implicit, implicitfast]` | `"Euler"` | Numerical integrator |
+| `solver` | `[PGS, CG, Newton]` | `"Newton"` | Constraint solver |
+| `iterations` | int | `100` | Maximum solver iterations |
+| `tolerance` | real | `1e-8` | Solver convergence tolerance |
+| `ls_tolerance` | real | `0.01` | Line search tolerance |
+| `noslip_iterations` | int | `0` | No-slip solver iterations (0 = disabled) |
+| `cone` | `[pyramidal, elliptic]` | `"pyramidal"` | Friction cone approximation |
+| `jacobian` | `[dense, sparse, auto]` | `"auto"` | Jacobian storage format |
+| `impratio` | real | `1` | Ratio of impedance to inertia for elliptic cones |
+| `o_margin` | real | `0` | Override contact margin |
+
+#### `<option><flag>`
+
+Fine-grained enable/disable flags:
+
+```xml
+<option>
+  <flag gravity="enable" contact="enable" energy="disable"/>
+</option>
+```
+
+---
+
+### `<size>`
+
+Pre-allocate internal arrays. MuJoCo infers these automatically, but explicit values can improve performance or lift hard limits.
+
+```xml
+<size memory="10M" njmax="500" nconmax="100"/>
+```
+
+| Attribute | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `memory` | string | `"-1"` | Arena memory allocation (bytes, or suffix K/M/G) |
+| `njmax` | int | `-1` | Maximum number of scalar constraints (-1 = auto) |
+| `nconmax` | int | `-1` | Maximum number of contacts (-1 = auto) |
+| `nstack` | int | `-1` | Stack size in doubles (-1 = auto) |
+
+---
+
+### `<visual>`
+
+Visualization defaults: camera parameters, rendering flags, geometry colors, etc. These affect `simulate` and `Renderer` but not physics.
+
+---
+
+### `<statistic>`
+
+Overrides for model statistics that MuJoCo computes automatically (center of mass, bounding box extent, mean mass, etc.). Rarely needed manually.
+
+---
+
+### `<default>`
+
+CSS-like cascading defaults with class inheritance. See the [XML Schema](/api/xml-schema) page for a detailed explanation of the mechanism.
+
+```xml
+<default>
+  <geom rgba=".8 .6 .4 1" condim="3"/>
+  <joint damping="0.5"/>
+
+  <default class="robot">
+    <geom rgba="0 0.5 0.8 1"/>
+  </default>
+</default>
+```
+
+---
+
+### `<asset>`
+
+Declares meshes, textures, materials, height fields, and skins. Assets are referenced by name from geoms and other elements.
+
+<AccordionGroup>
+  <Accordion title="mesh">
+    ```xml
+    <asset>
+      <mesh name="thigh" file="thigh.stl" scale="1 1 1"/>
+      <mesh name="box" type="box" scale="0.1 0.2 0.3"/>
+    </asset>
+    ```
+
+    | Attribute | Description |
+    |-----------|-------------|
+    | `name` | Unique identifier |
+    | `file` | Path to mesh file (OBJ, STL, MSH) |
+    | `scale` | Per-axis scale factor |
+    | `type` | Built-in primitive: `box`, `cylinder`, `ellipsoid`, `sphere`, `capsule` |
+  </Accordion>
+
+  <Accordion title="texture">
+    ```xml
+    <asset>
+      <texture name="grid" type="2d" file="grid.png"/>
+      <texture name="sky" type="skybox" file="sky.png"/>
+      <texture name="checker" type="2d" builtin="checker"
+               rgb1="0.2 0.3 0.4" rgb2="0.9 0.9 0.9" width="512" height="512"/>
+    </asset>
+    ```
+  </Accordion>
+
+  <Accordion title="material">
+    ```xml
+    <asset>
+      <material name="shiny" texture="grid" shininess="0.9"
+                specular="0.5" reflectance="0.1"/>
+    </asset>
+    ```
+  </Accordion>
+
+  <Accordion title="hfield (heightfield)">
+    ```xml
+    <asset>
+      <hfield name="terrain" file="terrain.png"
+              nrow="128" ncol="128"
+              size="10 10 2 0.1"/>
+    </asset>
+    ```
+  </Accordion>
+</AccordionGroup>
+
+---
+
+### `<worldbody>`
+
+The root of the kinematic tree. All bodies, geoms, lights, and cameras are children (directly or transitively) of `worldbody`. See the [body sub-elements](#body-sub-elements) section below.
+
+---
+
+### `<contact>`
+
+Explicit contact pair specifications and exclusions, supplementing the automatic contact detection.
+
+```xml
+<contact>
+  <!-- Force contact between two geoms that would otherwise not touch -->
+  <pair geom1="ground" geom2="foot" condim="6" friction="1.5 0.1 0.1"/>
+
+  <!-- Exclude automatic contact between parent and child -->
+  <exclude body1="torso" body2="head"/>
+</contact>
+```
+
+---
+
+### `<equality>`
+
+Equality constraints between bodies, joints, tendons, or spatial locations.
+
+```xml
+<equality>
+  <joint joint1="left_hip" joint2="right_hip" polycoef="0 1 0 0 0"/>
+  <weld body1="hand" body2="object" relpose="0 0 0  1 0 0 0"/>
+  <connect body1="rod_end" body2="socket" anchor="0.1 0 0"/>
+</equality>
+```
+
+---
+
+### `<tendon>`
+
+Tendons transmit forces along paths through the kinematic tree.
+
+<AccordionGroup>
+  <Accordion title="fixed — linear combination of joints">
+    ```xml
+    <tendon>
+      <fixed name="flex" range="0 1" stiffness="100" damping="5">
+        <joint joint="knee" coef="1"/>
+        <joint joint="ankle" coef="-0.5"/>
+      </fixed>
+    </tendon>
+    ```
+  </Accordion>
+
+  <Accordion title="spatial — path through space">
+    ```xml
+    <tendon>
+      <spatial name="bicep" width="0.005" material="tendon_mat">
+        <site site="shoulder_attach"/>
+        <geom geom="humerus" sidesite="bicep_side"/>
+        <site site="elbow_attach"/>
+      </spatial>
+    </tendon>
+    ```
+  </Accordion>
+</AccordionGroup>
+
+---
+
+### `<actuator>`
+
+Actuator definitions. See the [Actuator shorthand elements](#actuator-shorthand-elements) section for convenient shorthand forms.
+
+---
+
+### `<sensor>`
+
+Sensor definitions. Readings are concatenated into `MjData.sensordata`.
+
+<AccordionGroup>
+  <Accordion title="Joint sensors">
+    ```xml
+    <sensor>
+      <jointpos joint="hip" name="hip_pos"/>
+      <jointvel joint="hip" name="hip_vel"/>
+      <jointacc joint="hip" name="hip_acc"/>
+      <jointlimitfrc joint="hip" name="hip_lim"/>
+    </sensor>
+    ```
+  </Accordion>
+
+  <Accordion title="Body sensors">
+    ```xml
+    <sensor>
+      <accelerometer site="imu" name="accel"/>
+      <gyro site="imu" name="gyro"/>
+      <velocimeter site="imu" name="vel"/>
+      <force site="foot" name="foot_force"/>
+      <torque site="foot" name="foot_torque"/>
+    </sensor>
+    ```
+  </Accordion>
+
+  <Accordion title="Geometric sensors">
+    ```xml
+    <sensor>
+      <framepos objtype="body" objname="torso" name="torso_pos"/>
+      <framequat objtype="body" objname="torso" name="torso_quat"/>
+      <framelinvel objtype="body" objname="torso" name="torso_linvel"/>
+      <frameangvel objtype="body" objname="torso" name="torso_angvel"/>
+    </sensor>
+    ```
+  </Accordion>
+
+  <Accordion title="Contact sensors">
+    ```xml
+    <sensor>
+      <touch site="foot_touch" name="contact"/>
+    </sensor>
+    ```
+  </Accordion>
+</AccordionGroup>
+
+---
+
+### `<keyframe>`
+
+Saved simulation states that can be restored via `mujoco.mj_resetDataKeyframe`.
+
+```xml
+<keyframe>
+  <key name="home" time="0"
+       qpos="0 0 1.2  1 0 0 0  0 0 0 0"
+       qvel="0 0 0  0 0 0  0 0 0 0"
+       ctrl="0 0 0 0"/>
+</keyframe>
+```
+
+---
+
+## Body sub-elements
+
+Bodies form the kinematic tree. Each `<body>` can contain joints, geoms, sites, cameras, lights, and nested child bodies.
+
+### `<body>`
+
+```xml
+<body
+  name="torso"
+  pos="0 0 1.2"
+  quat="1 0 0 0"
+  childclass="robot"
+  gravcomp="0"
+  mocap="false"
+>
+  <!-- joints, geoms, sites, cameras, lights, child bodies -->
+</body>
+```
+
+| Attribute | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `name` | string | — | Unique body name |
+| `pos` | real(3) | `0 0 0` | Position of body frame origin relative to parent |
+| `quat` | real(4) | `1 0 0 0` | Orientation quaternion (w x y z) relative to parent |
+| `axisangle` | real(4) | — | Orientation as axis-angle (x y z angle) |
+| `xyaxes` | real(6) | — | Orientation specified by x-axis and y-axis vectors |
+| `zaxis` | real(3) | — | Orientation specified by z-axis direction |
+| `euler` | real(3) | — | Euler angles (sequence set by `compiler eulerseq`) |
+| `childclass` | string | — | Default class applied to all children |
+| `mocap` | bool | `"false"` | Treat body as motion-capture target (kinematic) |
+| `gravcomp` | real | `0` | Gravity compensation coefficient (1 = full compensation) |
+| `user` | real(N) | — | User data array |
+
+---
+
+### `<joint>`
+
+```xml
+<joint
+  name="hip"
+  type="hinge"
+  axis="0 1 0"
+  pos="0 0 0"
+  range="-90 90"
+  limited="true"
+  stiffness="0"
+  damping="0.5"
+  armature="0.01"
+  frictionloss="0"
+/>
+```
+
+| Attribute | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `name` | string | — | Unique joint name |
+| `type` | `[free, ball, slide, hinge]` | `"hinge"` | Joint type |
+| `axis` | real(3) | `0 0 1` | Joint axis in parent body frame |
+| `pos` | real(3) | `0 0 0` | Joint anchor position in parent body frame |
+| `range` | real(2) | — | Angular/translational limits (requires `limited="true"`) |
+| `limited` | `[false, true, auto]` | `"auto"` | Enable joint limits |
+| `stiffness` | real | `0` | Spring stiffness (force/torque per unit displacement) |
+| `damping` | real | `0` | Velocity-proportional damping |
+| `armature` | real | `0` | Rotor inertia (added to effective inertia) |
+| `frictionloss` | real | `0` | Dry friction loss |
+| `ref` | real | `0` | Reference angle/position for spring |
+| `springref` | real | `0` | Rest length/angle for the spring |
+
+---
+
+### `<geom>`
+
+```xml
+<geom
+  name="thigh"
+  type="capsule"
+  pos="0 0 -0.15"
+  size="0.04 0.15"
+  mass="1.0"
+  material="robot_mat"
+  rgba="0.8 0.6 0.4 1"
+  contype="1"
+  conaffinity="1"
+  condim="3"
+  friction="1 0.005 0.0001"
+/>
+```
+
+| Attribute | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `name` | string | — | Unique geom name |
+| `type` | `[plane, hfield, sphere, capsule, ellipsoid, cylinder, box, mesh, sdf]` | `"sphere"` | Geometry type |
+| `pos` | real(3) | `0 0 0` | Position in parent body frame |
+| `quat` / `axisangle` / `euler` | real | `1 0 0 0` | Orientation in parent body frame |
+| `size` | real(N) | — | Dimensions (interpretation depends on type) |
+| `fromto` | real(6) | — | Endpoints for capsule/cylinder/box (alternative to pos+size) |
+| `mass` | real | — | Explicit mass (overrides density) |
+| `density` | real | `1000` | Material density for inertia computation |
+| `material` | string | — | Reference to an `<asset>` material |
+| `rgba` | real(4) | `0.5 0.5 0.5 1` | RGBA color (overridden by material) |
+| `contype` | int | `1` | Contact type bitmask |
+| `conaffinity` | int | `1` | Contact affinity bitmask (collision if `contype & conaffinity != 0`) |
+| `condim` | `[1, 3, 4, 6]` | `3` | Contact dimensionality |
+| `friction` | real(3) | `1 0.005 0.0001` | Sliding, torsional, and rolling friction |
+| `solref` | real(2) | `0.02 1` | Constraint solver reference (timeconst, dampratio) |
+| `solimp` | real(5) | `0.9 0.95 0.001 0.5 2` | Constraint solver impedance |
+| `mesh` | string | — | Mesh asset name (for `type="mesh"`) |
+
+**Geom type size conventions:**
+
+| Type | `size` fields |
+|------|--------------|
+| `sphere` | radius |
+| `capsule` | radius, half-height |
+| `cylinder` | radius, half-height |
+| `box` | half-size along x, y, z |
+| `ellipsoid` | half-size along x, y, z |
+| `plane` | half-width, half-height, grid spacing |
+| `mesh` | ignored (mesh file defines shape) |
+
+---
+
+### `<site>`
+
+Sites are zero-mass attachment points for sensors, tendons, and cameras.
+
+```xml
+<site
+  name="imu"
+  type="sphere"
+  pos="0 0 0.1"
+  size="0.02"
+  rgba="1 0 0 0.5"
+  material="site_mat"
+/>
+```
+
+| Attribute | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `name` | string | — | Unique site name |
+| `type` | `[sphere, capsule, cylinder, box, ellipsoid]` | `"sphere"` | Visual type (for display only) |
+| `pos` | real(3) | `0 0 0` | Position in parent body frame |
+| `quat` / `axisangle` / `euler` | real | — | Orientation in parent body frame |
+| `size` | real(N) | `0.005` | Visual dimensions |
+| `rgba` | real(4) | `0.5 0.5 0.5 1` | RGBA color |
+| `material` | string | — | Material reference |
+
+---
+
+### `<camera>`
+
+```xml
+<camera
+  name="front"
+  mode="fixed"
+  pos="0 -3 1"
+  quat="0.924 0.383 0 0"
+  fovy="45"
+/>
+```
+
+| Attribute | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `name` | string | — | Unique camera name |
+| `mode` | `[fixed, track, trackcom, targetbody, targetbodycom]` | `"fixed"` | Follow mode |
+| `pos` | real(3) | `0 0 0` | Position in parent body frame |
+| `quat` / `xyaxes` | real | — | Orientation |
+| `target` | string | — | Body to track (for track/target modes) |
+| `fovy` | real | `45` | Vertical field of view in degrees |
+| `ipd` | real | `0.068` | Inter-pupillary distance for stereo |
+
+---
+
+### `<light>`
+
+```xml
+<light
+  name="main"
+  mode="fixed"
+  pos="0 0 3"
+  dir="0 0 -1"
+  diffuse="0.8 0.8 0.8"
+  specular="0.2 0.2 0.2"
+  castshadow="true"
+  attenuation="1 0 0"
+/>
+```
+
+| Attribute | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `name` | string | — | Unique light name |
+| `mode` | `[fixed, track, trackcom, targetbody, targetbodycom]` | `"fixed"` | Follow mode |
+| `pos` | real(3) | `0 0 0` | Position in parent body frame |
+| `dir` | real(3) | `0 0 -1` | Light direction |
+| `diffuse` | real(3) | `0.7 0.7 0.7` | Diffuse color |
+| `specular` | real(3) | `0.3 0.3 0.3` | Specular color |
+| `castshadow` | bool | `"true"` | Whether the light casts shadows |
+| `attenuation` | real(3) | `1 0 0` | Constant, linear, quadratic attenuation |
+| `cutoff` | real | `45` | Spotlight cutoff angle (degrees) |
+| `exponent` | real | `10` | Spotlight exponent |
+
+---
+
+## Actuator shorthand elements
+
+These are convenience wrappers around the general `<actuator><general>` element. Each sets specific fields of the underlying actuator and leaves the rest at their defaults.
+
+```xml
+<actuator>
+  <!-- Direct force/torque actuator -->
+  <motor joint="hip" gear="1" ctrllimited="true" ctrlrange="-1 1"/>
+
+  <!-- PD position controller -->
+  <position joint="knee" kp="100" kv="10" ctrllimited="true" ctrlrange="-1.5 1.5"/>
+
+  <!-- Velocity controller -->
+  <velocity joint="ankle" kv="50" ctrllimited="true" ctrlrange="-3 3"/>
+
+  <!-- Hydraulic/pneumatic cylinder via tendon -->
+  <cylinder tendon="flex" timeconst="0.1" range="0 1" area="0.0025"/>
+
+  <!-- Hill-type muscle model -->
+  <muscle joint="shoulder" scale="300" lmin="0.75" lmax="1.05"/>
+
+  <!-- General actuator (full control) -->
+  <general
+    joint="wrist"
+    gaintype="fixed"
+    gainprm="100"
+    biastype="affine"
+    biasprm="0 -100 -10"
+    dyntype="integrator"
+    dynprm="1"
+    ctrllimited="true"
+    ctrlrange="-1 1"
+  />
+</actuator>
+```
+
+### Common actuator attributes
+
+| Attribute | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `name` | string | — | Unique actuator name |
+| `joint` | string | — | Joint to actuate (alternative: `tendon`, `site`) |
+| `tendon` | string | — | Tendon to actuate |
+| `gear` | real(6) | `1 0 0 0 0 0` | Force/torque transmission ratio |
+| `ctrllimited` | `[false, true, auto]` | `"auto"` | Enable control range clamping |
+| `ctrlrange` | real(2) | `0 0` | Minimum and maximum control values |
+| `forcelimited` | bool | `"false"` | Enable force range clamping |
+| `forcerange` | real(2) | `-1 1` | Minimum and maximum output force |
+| `actlimited` | bool | `"false"` | Enable activation range clamping |
+| `actrange` | real(2) | `0 1` | Activation range (for stateful actuators) |
+
+---
+
+## Meta elements
+
+### `<include>`
+
+Merges another MJCF file at the point of inclusion:
+
+```xml
+<mujoco>
+  <include file="robot_arm.xml"/>
+  <include file="scene.xml"/>
+</mujoco>
+```
+
+### `<frame>`
+
+A pure coordinate transform that affects its children and disappears on save:
+
+```xml
+<worldbody>
+  <frame pos="1 0 0" euler="0 0 45">
+    <body name="rotated_obj">
+      <!-- this body is offset by [1,0,0] and rotated 45° around Z -->
+    </body>
+  </frame>
+</worldbody>
+```
+
+### `<replicate>`
+
+Duplicates a subtree N times with incremental offsets:
+
+```xml
+<worldbody>
+  <replicate count="5" sep="0.3 0 0">
+    <body name="leg">
+      <geom type="capsule" size="0.02 0.15"/>
+      <joint type="hinge" axis="0 1 0"/>
+    </body>
+  </replicate>
+</worldbody>
+```
+
+---
+
+## Complete example model
+
+The following MJCF defines a simple two-link arm with motors and sensors:
+
+```xml
+<mujoco model="simple_arm">
+  <compiler angle="degree"/>
+  <option timestep="0.002" gravity="0 0 -9.81" integrator="RK4"/>
+
+  <default>
+    <geom rgba=".8 .6 .4 1" condim="3" density="1000"/>
+    <joint damping="0.5" armature="0.01"/>
+    <motor ctrllimited="true" ctrlrange="-1 1"/>
+  </default>
+
+  <asset>
+    <material name="floor_mat" rgba=".9 .9 .9 1"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 3" dir="0 0 -1" diffuse="0.8 0.8 0.8" castshadow="true"/>
+    <geom type="plane" size="2 2 0.1" material="floor_mat"/>
+
+    <!-- Camera for rendering -->
+    <camera name="side" pos="0 -2.5 1.5" xyaxes="1 0 0  0 0.5 1" fovy="45"/>
+
+    <body name="link1" pos="0 0 0.5">
+      <joint name="joint1" type="hinge" axis="0 1 0" range="-90 90" limited="true"/>
+      <geom type="capsule" size="0.05" fromto="0 0 -0.25  0 0 0.25"/>
+      <!-- IMU sensor site -->
+      <site name="imu1" pos="0 0 0" size="0.01" rgba="1 0 0 1"/>
+
+      <body name="link2" pos="0 0 0.25">
+        <joint name="joint2" type="hinge" axis="0 1 0" range="-90 90" limited="true"/>
+        <geom type="capsule" size="0.04" fromto="0 0 -0.2  0 0 0.2"/>
+        <!-- End effector site -->
+        <site name="ee" pos="0 0 0.2" size="0.015" rgba="0 1 0 1"/>
+      </body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <motor name="act1" joint="joint1" gear="100"/>
+    <motor name="act2" joint="joint2" gear="80"/>
+  </actuator>
+
+  <sensor>
+    <jointpos joint="joint1" name="j1_pos"/>
+    <jointvel joint="joint1" name="j1_vel"/>
+    <jointpos joint="joint2" name="j2_pos"/>
+    <jointvel joint="joint2" name="j2_vel"/>
+    <accelerometer site="imu1" name="imu1_accel"/>
+    <gyro site="imu1" name="imu1_gyro"/>
+    <framepos objtype="site" objname="ee" name="ee_pos"/>
+  </sensor>
+
+  <keyframe>
+    <key name="home" qpos="0 0" ctrl="0 0"/>
+  </keyframe>
+</mujoco>
+```
+
+---
+
+## Attribute types
+
+| Type | Meaning |
+|------|---------|
+| `string` | Arbitrary string (file path, element name) |
+| `int` | Single integer |
+| `int(N)` | Array of N integers |
+| `real` | Single floating-point value |
+| `real(N)` | Array of N floats |
+| `[kw1, kw2, ...]` | Keyword enum; valid values listed in brackets |
+| `bool` | `"true"` or `"false"` |
+
+Optional attributes without explicit defaults are initialized in an "undefined" state (distinct from any valid setting), allowing the compiler to distinguish between explicitly set and unset attributes.

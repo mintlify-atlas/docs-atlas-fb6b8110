@@ -1,0 +1,729 @@
+---
+title: "Python Bindings"
+description: "Complete reference for the MuJoCo Python API — MjModel, MjData, simulation functions, named access, viewer, renderer, MjSpec, and enums."
+---
+
+MuJoCo ships native Python bindings developed in C++ using [pybind11](https://pybind11.readthedocs.io/). The bindings are distributed as the `mujoco` package on PyPI and expose structs, functions, constants, and enums as close to the C API as possible, while diverging deliberately in a number of places for Pythonic ergonomics.
+
+```bash
+pip install mujoco
+```
+
+A copy of the MuJoCo library is bundled in the package — no separate download is needed.
+
+<Note>
+  Struct names are PEP 8–capitalized in Python: `mjData` → `mujoco.MjData`, `mjModel` → `mujoco.MjModel`, etc.
+</Note>
+
+---
+
+## MjModel
+
+`MjModel` is the compiled model representation. It has no direct Python constructor; instead, use one of three static factory functions.
+
+### Factory functions
+
+<AccordionGroup>
+  <Accordion title="MjModel.from_xml_string">
+    ```python
+    mujoco.MjModel.from_xml_string(xml: str, assets: dict[str, bytes] = {}) -> MjModel
+    ```
+
+    Compile a model from an in-memory XML string. The optional `assets` dictionary maps asset file names (e.g. `"robot.stl"`) to their raw bytes, which are used to resolve asset references without touching the filesystem.
+
+    ```python
+    import mujoco
+
+    XML = """
+    <mujoco>
+      <worldbody>
+        <body>
+          <freejoint/>
+          <geom type="sphere" size="0.1"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    model = mujoco.MjModel.from_xml_string(XML)
+    ```
+  </Accordion>
+
+  <Accordion title="MjModel.from_xml_path">
+    ```python
+    mujoco.MjModel.from_xml_path(path: str, assets: dict[str, bytes] = {}) -> MjModel
+    ```
+
+    Load and compile a model from an MJCF XML file on disk. The `assets` dictionary can supplement on-disk files.
+
+    ```python
+    model = mujoco.MjModel.from_xml_path('/path/to/robot.xml')
+    ```
+  </Accordion>
+
+  <Accordion title="MjModel.from_binary_path">
+    ```python
+    mujoco.MjModel.from_binary_path(path: str) -> MjModel
+    ```
+
+    Load a precompiled MJB (binary) model file. Binary models load faster than XML and do not require the compiler.
+
+    ```python
+    model = mujoco.MjModel.from_binary_path('/path/to/robot.mjb')
+    ```
+  </Accordion>
+</AccordionGroup>
+
+### Key attributes
+
+| Attribute | Type | Description |
+|-----------|------|-------------|
+| `nq` | `int` | Number of generalized coordinates |
+| `nv` | `int` | Number of degrees of freedom |
+| `nu` | `int` | Number of actuators |
+| `nbody` | `int` | Number of bodies (including the world body) |
+| `njnt` | `int` | Number of joints |
+| `ngeom` | `int` | Number of geoms |
+| `nsite` | `int` | Number of sites |
+| `ncam` | `int` | Number of cameras |
+| `ntendon` | `int` | Number of tendons |
+| `nactuator` | `int` | Number of actuators (same as `nu`) |
+| `nsensor` | `int` | Number of sensors |
+| `opt` | `MjOption` | Physics options (timestep, gravity, solver, …) |
+| `vis` | `MjVisual` | Visualization options |
+| `stat` | `MjStatistic` | Computed model statistics (meanmass, extent, center) |
+
+---
+
+## MjData
+
+`MjData` holds the simulation state and is initialized from an `MjModel`.
+
+```python
+mujoco.MjData(model: MjModel) -> MjData
+```
+
+```python
+model = mujoco.MjModel.from_xml_path('robot.xml')
+data  = mujoco.MjData(model)
+```
+
+<Warning>
+  MjData fields expose raw MuJoCo memory without copying. If you need to log a value across multiple steps, call `.copy()` on the NumPy array view: `positions.append(data.xpos.copy())`.
+</Warning>
+
+### Key attributes
+
+<AccordionGroup>
+  <Accordion title="Generalized coordinates">
+    | Attribute | Shape | Description |
+    |-----------|-------|-------------|
+    | `time` | `()` | Simulation time (seconds) |
+    | `qpos` | `(nq,)` | Generalized positions |
+    | `qvel` | `(nv,)` | Generalized velocities |
+    | `qacc` | `(nv,)` | Generalized accelerations |
+    | `qacc_warmstart` | `(nv,)` | Acceleration used for warm-starting the constraint solver |
+  </Accordion>
+
+  <Accordion title="Actuation and forces">
+    | Attribute | Shape | Description |
+    |-----------|-------|-------------|
+    | `ctrl` | `(nu,)` | Applied control signals |
+    | `act` | `(na,)` | Actuator activations |
+    | `qfrc_applied` | `(nv,)` | Applied generalized forces |
+    | `xfrc_applied` | `(nbody, 6)` | Applied Cartesian forces/torques per body |
+  </Accordion>
+
+  <Accordion title="Cartesian kinematics">
+    | Attribute | Shape | Description |
+    |-----------|-------|-------------|
+    | `xpos` | `(nbody, 3)` | Body positions in global frame |
+    | `xquat` | `(nbody, 4)` | Body orientations (quaternion) in global frame |
+    | `xmat` | `(nbody, 9)` | Body orientation matrices in global frame |
+    | `geom_xpos` | `(ngeom, 3)` | Geom positions in global frame |
+    | `site_xpos` | `(nsite, 3)` | Site positions in global frame |
+    | `cam_xpos` | `(ncam, 3)` | Camera positions in global frame |
+  </Accordion>
+
+  <Accordion title="Sensors and contacts">
+    | Attribute | Shape | Description |
+    |-----------|-------|-------------|
+    | `sensordata` | `(nsensordata,)` | Concatenated sensor readings |
+    | `contact` | array of `MjContact` | Active contacts (see `ncon` for count) |
+    | `ncon` | `int` | Number of active contacts |
+    | `warning` | array of `MjWarningStat` | Per-type warning counters |
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Core simulation functions
+
+All simulation functions accept `(model: MjModel, data: MjData)` and modify `data` in place. They release the Python GIL for the duration of the C call.
+
+<AccordionGroup>
+  <Accordion title="mj_step — advance one timestep">
+    ```python
+    mujoco.mj_step(model: MjModel, data: MjData, nstep: int = 1) -> None
+    ```
+
+    Advance the simulation by one (or `nstep`) timesteps. When `nstep > 1`, the GIL is not re-acquired between steps, giving better throughput.
+
+    ```python
+    # Advance by 20 steps without GIL re-acquisition between steps
+    mujoco.mj_step(model, data, nstep=20)
+    ```
+  </Accordion>
+
+  <Accordion title="mj_step1 / mj_step2 — split step">
+    ```python
+    mujoco.mj_step1(model: MjModel, data: MjData) -> None
+    mujoco.mj_step2(model: MjModel, data: MjData) -> None
+    ```
+
+    Split a single timestep into two halves. `mj_step1` computes forward dynamics up to (but not including) the integration step; `mj_step2` integrates. This is useful to inject control between the two halves.
+
+    ```python
+    mujoco.mj_step1(model, data)
+    data.ctrl[:] = my_policy(data)  # apply control between halves
+    mujoco.mj_step2(model, data)
+    ```
+  </Accordion>
+
+  <Accordion title="mj_forward — forward dynamics only">
+    ```python
+    mujoco.mj_forward(model: MjModel, data: MjData) -> None
+    ```
+
+    Compute forward dynamics (positions, velocities, accelerations, sensor values) without advancing time. Useful for computing forces or Jacobians at the current state.
+  </Accordion>
+
+  <Accordion title="mj_inverse — inverse dynamics">
+    ```python
+    mujoco.mj_inverse(model: MjModel, data: MjData) -> None
+    ```
+
+    Compute inverse dynamics: given `qpos`, `qvel`, and `qacc`, compute the required generalized forces `qfrc_inverse`.
+  </Accordion>
+
+  <Accordion title="mj_resetData / mj_resetDataKeyframe">
+    ```python
+    mujoco.mj_resetData(model: MjModel, data: MjData) -> None
+    mujoco.mj_resetDataKeyframe(model: MjModel, data: MjData, key: int) -> None
+    ```
+
+    Reset `data` to the model default state, or to a specific keyframe stored in the MJCF model.
+
+    ```python
+    mujoco.mj_resetData(model, data)          # reset to defaults
+    mujoco.mj_resetDataKeyframe(model, data, 0)  # reset to keyframe 0
+    ```
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Named access
+
+Well-designed MuJoCo models name their joints, geoms, bodies, and other entities. The Python bindings provide O(1) named access on both `MjModel` and `MjData` via accessor methods.
+
+```python
+# MjModel named access — returns an accessor with field slices
+m.body('torso').id         # int — equivalent to mj_name2id(m, mjOBJ_BODY, 'torso')
+m.geom('gizmo').rgba       # np.ndarray shape (4,) — RGBA color
+m.joint('hip').qposadr     # int — index into qpos
+
+# MjData named access — fields scoped to the named entity
+d.joint('hip').qpos        # np.ndarray — qpos slice for this joint (varies by type)
+d.joint('hip').qvel        # np.ndarray — qvel slice for this joint
+d.sensor('accel').data     # np.ndarray — sensor reading for 'accel'
+d.body('torso').xpos       # np.ndarray shape (3,) — Cartesian position
+
+# Reverse lookup: id → name
+m.geom(3).name             # str — name of geom with id 3
+```
+
+<Note>
+  Named access is O(1) regardless of model size. Each accessor returns NumPy array *views* into the underlying MuJoCo memory — call `.copy()` if you need to preserve the value across steps.
+</Note>
+
+### Full list of name categories
+
+The following categories are available on `MjModel` and `MjData`. Python aliases are shown where defined:
+
+| Category | Alias |
+|----------|-------|
+| `body` | — |
+| `jnt` | `joint` |
+| `geom` | — |
+| `site` | — |
+| `cam` | `camera` |
+| `light` | — |
+| `mesh` | — |
+| `skin` | — |
+| `hfield` | — |
+| `tex` | `texture` |
+| `mat` | `material` |
+| `pair` | — |
+| `exclude` | — |
+| `eq` | `equality` |
+| `tendon` | `ten` |
+| `actuator` | — |
+| `sensor` | — |
+| `numeric` | — |
+| `text` | — |
+| `tuple` | — |
+| `key` | `keyframe` |
+
+---
+
+## Viewer
+
+The `mujoco.viewer` module provides an interactive GUI viewer built on the same codebase as the standalone `simulate` application.
+
+### Managed viewer (blocking)
+
+```python
+import mujoco
+import mujoco.viewer
+
+model = mujoco.MjModel.from_xml_path('robot.xml')
+data  = mujoco.MjData(model)
+
+# Blocks until the window is closed
+mujoco.viewer.launch(model, data)
+```
+
+`viewer.launch()` runs the physics loop internally. Use this mode when your control logic is implemented as MuJoCo callbacks (`mjcb_control`, engine plugins, etc.).
+
+### Passive viewer (non-blocking)
+
+```python
+import time
+import mujoco
+import mujoco.viewer
+
+model = mujoco.MjModel.from_xml_path('robot.xml')
+data  = mujoco.MjData(model)
+
+with mujoco.viewer.launch_passive(model, data) as viewer:
+    start = time.time()
+    while viewer.is_running() and time.time() - start < 30:
+        step_start = time.time()
+
+        mujoco.mj_step(model, data)
+
+        with viewer.lock():
+            # Toggle contact point visualization every 2 seconds
+            viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_CONTACTPOINT] = int(data.time % 2)
+
+        viewer.sync()  # push physics state to the GUI
+
+        time_until_next_step = model.opt.timestep - (time.time() - step_start)
+        if time_until_next_step > 0:
+            time.sleep(time_until_next_step)
+```
+
+<Warning>
+  On macOS, `launch_passive` requires the `mjpython` launcher (installed with the `mujoco` package) instead of the standard `python` command, due to a platform limitation that requires rendering on the main thread.
+</Warning>
+
+### Passive viewer handle attributes
+
+| Attribute / Method | Description |
+|--------------------|-------------|
+| `cam`, `opt`, `pert` | `mjvCamera`, `mjvOption`, `mjvPerturb` — must be modified under `lock()` |
+| `lock()` | Context manager mutex; hold while modifying model/data or visualization state |
+| `sync(state_only=False)` | Push physics state changes to the GUI and pull GUI inputs back |
+| `is_running()` | Returns `True` if the viewer window is open |
+| `close()` | Programmatically close the window |
+| `user_scn` | `mjvScene` for custom visualization geoms and rendering flags |
+| `update_hfield(id)` | Refresh height-field rendering data |
+| `update_mesh(id)` | Refresh mesh rendering data |
+| `update_texture(id)` | Refresh texture rendering data |
+
+### Optional keyword arguments for `launch_passive`
+
+| Argument | Type | Description |
+|----------|------|-------------|
+| `key_callback` | `Callable[[int], None]` | Called on keyboard events; useful for pause/resume |
+| `show_left_ui` | `bool` | Whether the left UI panel is visible on launch |
+| `show_right_ui` | `bool` | Whether the right UI panel is visible on launch |
+
+### Standalone command-line app
+
+```bash
+python -m mujoco.viewer                           # drag-and-drop to load a model
+python -m mujoco.viewer --mjcf=/path/to/model.xml # open a specific model
+```
+
+---
+
+## Renderer
+
+`mujoco.Renderer` provides offscreen rendering without a display.
+
+```python
+renderer = mujoco.Renderer(model: MjModel, height: int = 240, width: int = 320)
+```
+
+### Methods
+
+<AccordionGroup>
+  <Accordion title="update_scene">
+    ```python
+    renderer.update_scene(data: MjData, camera: str | int = -1) -> None
+    ```
+
+    Update the internal scene from the current physics state. Pass a camera name or index to choose the viewpoint; `-1` uses the default free camera.
+
+    ```python
+    renderer.update_scene(data, camera='front_cam')
+    ```
+  </Accordion>
+
+  <Accordion title="render">
+    ```python
+    renderer.render() -> np.ndarray  # shape (height, width, 3), dtype uint8
+    ```
+
+    Render the current scene and return an RGB image. Must call `update_scene` first.
+
+    ```python
+    import mediapy as media
+
+    renderer.update_scene(data)
+    img = renderer.render()        # (240, 320, 3) uint8
+    media.show_image(img)
+    ```
+  </Accordion>
+
+  <Accordion title="Depth rendering">
+    ```python
+    renderer.enable_depth_rendering() -> None
+    renderer.disable_depth_rendering() -> None
+    ```
+
+    Switch between depth and RGB rendering modes. In depth mode, `render()` returns a `(H, W)` `float32` array of linearized depth values in meters.
+
+    ```python
+    renderer.enable_depth_rendering()
+    renderer.update_scene(data)
+    depth = renderer.render()      # (240, 320) float32
+    renderer.disable_depth_rendering()
+    ```
+  </Accordion>
+
+  <Accordion title="close">
+    ```python
+    renderer.close() -> None
+    ```
+
+    Free the underlying OpenGL resources. The renderer is automatically closed when the object is garbage-collected, but calling `close()` explicitly is recommended in long-running scripts.
+  </Accordion>
+</AccordionGroup>
+
+### Full rendering example
+
+```python
+import mujoco
+import numpy as np
+
+model = mujoco.MjModel.from_xml_path('robot.xml')
+data  = mujoco.MjData(model)
+
+renderer = mujoco.Renderer(model, height=480, width=640)
+
+frames = []
+mujoco.mj_resetData(model, data)
+for _ in range(200):
+    mujoco.mj_step(model, data)
+    if len(frames) < data.time * 30:   # 30 fps
+        renderer.update_scene(data)
+        frames.append(renderer.render().copy())
+
+renderer.close()
+```
+
+---
+
+## MjSpec — model editing
+
+`MjSpec` wraps the `mjSpec` C struct and enables programmatic model construction and modification, bypassing string manipulation entirely. It is roughly 100× faster than PyMJCF for the same task.
+
+### Construction
+
+```python
+# Empty spec
+spec = mujoco.MjSpec()
+spec.modelname = "my_robot"
+
+# From MJCF string
+spec = mujoco.MjSpec.from_string(xml_string)
+
+# From MJCF file
+spec = mujoco.MjSpec.from_file('/path/to/model.xml')
+
+# All constructors accept an optional assets dict
+assets = {'mesh.stl': open('mesh.stl', 'rb').read()}
+spec = mujoco.MjSpec.from_file('model.xml', assets=assets)
+```
+
+### Building a model
+
+```python
+import mujoco
+
+spec = mujoco.MjSpec()
+spec.modelname = "simple_arm"
+
+# Add a body to the world
+body = spec.worldbody.add_body(
+    pos=[0, 0, 0.5],
+    quat=[1, 0, 0, 0],
+)
+body.name = "link1"
+
+# Add a geom to the body
+geom = body.add_geom(
+    name='link1_geom',
+    type=mujoco.mjtGeom.mjGEOM_CAPSULE,
+    size=[0.05, 0.25, 0],
+    rgba=[0.8, 0.6, 0.4, 1],
+)
+
+# Add a joint
+joint = body.add_joint(
+    name='hip',
+    type=mujoco.mjtJoint.mjJNT_HINGE,
+    axis=[0, 1, 0],
+)
+
+# Add a child body
+child = body.add_body(pos=[0, 0, 0.5])
+child.name = "link2"
+child.add_geom(type=mujoco.mjtGeom.mjGEOM_CAPSULE, size=[0.04, 0.2, 0])
+child.add_joint(name='knee', type=mujoco.mjtJoint.mjJNT_HINGE, axis=[0, 1, 0])
+
+# Compile to MjModel
+model = spec.compile()
+data  = mujoco.MjData(model)
+
+# Export back to XML
+xml_str = spec.to_xml()
+print(xml_str)
+```
+
+### Attachment
+
+Multiple specs can be combined with attachments:
+
+```python
+parent = mujoco.MjSpec()
+child  = mujoco.MjSpec()
+
+parent_frame = parent.worldbody.add_frame()
+child_body   = child.worldbody.add_body()
+
+# Attach child body into parent frame, prefixing names to avoid collisions
+parent_frame.attach_body(child_body, prefix='child_', suffix='')
+
+# Alternatively, attach an entire child spec to a site in the parent
+parent.attach(child, site='attach_site', prefix='child_')
+```
+
+### Convenience methods
+
+| Method / Property | Description |
+|-------------------|-------------|
+| `spec.body('name')` | Look up a body by name, returns `None` if not found |
+| `spec.geom('name')` | Look up a geom by name |
+| `spec.bodies` | List of all bodies in the spec |
+| `spec.geoms` | List of all geoms |
+| `spec.joints` | List of all joints |
+| `spec.actuators` | List of all actuators |
+| `spec.sensors` | List of all sensors |
+| `spec.delete(element)` | Remove an element and all references to it |
+| `body.find_all('site')` | Recursively find all sites under a body |
+| `element.parent` | Parent body of any in-tree element |
+| `spec.to_zip(file)` | Serialize spec + assets to a zip file |
+| `MjSpec.from_zip(file)` | Deserialize from zip |
+
+### Binding to MjModel/MjData
+
+```python
+# Access MjData values via spec element references
+torsos = [data.bind(geom) for geom in spec.geoms if 'torso' in geom.name]
+xpos_x = [t.xpos[0] for t in torsos]
+```
+
+<Note>
+  `bind()` requires that `model` and `data` were compiled from this `spec`. Raises an error if elements have been added or removed since the last `spec.compile()`.
+</Note>
+
+---
+
+## Enums
+
+MuJoCo enums are available as `mujoco.mjtEnumType.ENUM_VALUE`. All members are also accessible from the top-level module.
+
+<AccordionGroup>
+  <Accordion title="mjtGeom — geometry types">
+    ```python
+    mujoco.mjtGeom.mjGEOM_PLANE      # 0
+    mujoco.mjtGeom.mjGEOM_HFIELD     # 1
+    mujoco.mjtGeom.mjGEOM_SPHERE     # 2
+    mujoco.mjtGeom.mjGEOM_CAPSULE    # 3
+    mujoco.mjtGeom.mjGEOM_ELLIPSOID  # 4
+    mujoco.mjtGeom.mjGEOM_CYLINDER   # 5
+    mujoco.mjtGeom.mjGEOM_BOX        # 6
+    mujoco.mjtGeom.mjGEOM_MESH       # 7
+    mujoco.mjtGeom.mjGEOM_SDF        # 8 (signed distance field)
+    ```
+  </Accordion>
+
+  <Accordion title="mjtJoint — joint types">
+    ```python
+    mujoco.mjtJoint.mjJNT_FREE   # 6-DOF floating joint (7 qpos, 6 qvel)
+    mujoco.mjtJoint.mjJNT_BALL   # 3-DOF ball joint (4 qpos, 3 qvel)
+    mujoco.mjtJoint.mjJNT_SLIDE  # 1-DOF translational joint
+    mujoco.mjtJoint.mjJNT_HINGE  # 1-DOF rotational joint
+    ```
+  </Accordion>
+
+  <Accordion title="mjtObj — object types">
+    ```python
+    mujoco.mjtObj.mjOBJ_UNKNOWN
+    mujoco.mjtObj.mjOBJ_BODY
+    mujoco.mjtObj.mjOBJ_JOINT
+    mujoco.mjtObj.mjOBJ_GEOM
+    mujoco.mjtObj.mjOBJ_SITE
+    mujoco.mjtObj.mjOBJ_CAMERA
+    mujoco.mjtObj.mjOBJ_LIGHT
+    mujoco.mjtObj.mjOBJ_MESH
+    mujoco.mjtObj.mjOBJ_TENDON
+    mujoco.mjtObj.mjOBJ_ACTUATOR
+    mujoco.mjtObj.mjOBJ_SENSOR
+    mujoco.mjtObj.mjOBJ_NUMERIC
+    mujoco.mjtObj.mjOBJ_TUPLE
+    mujoco.mjtObj.mjOBJ_KEY
+    ```
+  </Accordion>
+
+  <Accordion title="mjtSolver — constraint solver types">
+    ```python
+    mujoco.mjtSolver.mjSOL_PGS    # Projected Gauss-Seidel
+    mujoco.mjtSolver.mjSOL_CG     # Conjugate gradient
+    mujoco.mjtSolver.mjSOL_NEWTON # Newton (default)
+    ```
+  </Accordion>
+
+  <Accordion title="mjtIntegrator — integrator types">
+    ```python
+    mujoco.mjtIntegrator.mjINT_EULER        # Semi-implicit Euler (default)
+    mujoco.mjtIntegrator.mjINT_RK4          # 4th-order Runge-Kutta
+    mujoco.mjtIntegrator.mjINT_IMPLICIT     # Fully implicit
+    mujoco.mjtIntegrator.mjINT_IMPLICITFAST # Implicit, no RNE derivative
+    ```
+  </Accordion>
+
+  <Accordion title="mjtWarning — warning types">
+    ```python
+    mujoco.mjtWarning.mjWARN_INERTIA      # Inertia matrix is not positive-definite
+    mujoco.mjtWarning.mjWARN_CONTACTFULL  # Contact array is full
+    mujoco.mjtWarning.mjWARN_CNSTRFULL    # Constraint array is full
+    mujoco.mjtWarning.mjWARN_VGEOMFULL    # Visual geom array is full
+    mujoco.mjtWarning.mjWARN_BADQPOS      # Invalid position values
+    mujoco.mjtWarning.mjWARN_BADQVEL      # Invalid velocity values
+    mujoco.mjtWarning.mjWARN_BADQACC      # Invalid acceleration values
+    mujoco.mjtWarning.mjWARN_BADCTRL      # Invalid control values
+    ```
+  </Accordion>
+
+  <Accordion title="mjtDisableBit / mjtEnableBit — feature flags">
+    ```python
+    # Disable flags (bitwise OR into model.opt.disableflags)
+    mujoco.mjtDisableBit.mjDSBL_CONSTRAINT    # entire constraint solver
+    mujoco.mjtDisableBit.mjDSBL_EQUALITY      # equality constraints
+    mujoco.mjtDisableBit.mjDSBL_CONTACT       # contact constraints
+    mujoco.mjtDisableBit.mjDSBL_GRAVITY       # gravitational forces
+    mujoco.mjtDisableBit.mjDSBL_ACTUATION     # actuator forces
+    mujoco.mjtDisableBit.mjDSBL_SENSOR        # sensor computation
+
+    # Enable flags
+    mujoco.mjtEnableBit.mjENBL_OVERRIDE       # contact parameter override
+    mujoco.mjtEnableBit.mjENBL_ENERGY         # energy computation
+    mujoco.mjtEnableBit.mjENBL_FWDINV         # compare forward/inverse
+    mujoco.mjtEnableBit.mjENBL_INVDISCRETE    # discrete-time inverse dynamics
+    ```
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Callbacks
+
+MuJoCo exposes computation pipeline hooks as function pointer callbacks. Each callback `mjcb_foo` has Python accessors:
+
+```python
+def my_control(model, data):
+    data.ctrl[:] = -0.1 * data.qvel[:model.nu]
+
+mujoco.set_mjcb_control(my_control)  # install
+mujoco.get_mjcb_control()            # retrieve current callback
+mujoco.set_mjcb_control(None)        # remove
+```
+
+<Warning>
+  Python callbacks acquire the GIL on every invocation. This incurs significant overhead because callbacks are triggered multiple times per step. They are suitable for prototyping, not production loops. For production, implement callbacks in a native shared library and pass the function pointer via `ctypes`.
+</Warning>
+
+---
+
+## Error handling
+
+MuJoCo reports fatal errors via `mju_error`, which the Python bindings convert to catchable `mujoco.FatalError` exceptions using `longjmp`:
+
+```python
+try:
+    model = mujoco.MjModel.from_xml_string("<mujoco><bad/></mujoco>")
+except mujoco.FatalError as e:
+    print(f"MuJoCo error: {e}")
+```
+
+---
+
+## Minimal end-to-end example
+
+```python
+import mujoco
+
+XML = """
+<mujoco model="pendulum">
+  <option timestep="0.002"/>
+  <worldbody>
+    <body name="pole" pos="0 0 0">
+      <joint name="hinge" type="hinge" axis="0 1 0"/>
+      <geom type="capsule" size="0.02" fromto="0 0 0  0 0 0.6"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor joint="hinge" gear="1" ctrllimited="true" ctrlrange="-1 1"/>
+  </actuator>
+  <sensor>
+    <jointpos joint="hinge"/>
+    <jointvel joint="hinge"/>
+  </sensor>
+</mujoco>
+"""
+
+model = mujoco.MjModel.from_xml_string(XML)
+data  = mujoco.MjData(model)
+
+# Run for 1 simulated second
+while data.time < 1.0:
+    data.ctrl[0] = 0.5  # constant torque
+    mujoco.mj_step(model, data)
+
+print(f"Final angle: {data.joint('hinge').qpos[0]:.4f} rad")
+print(f"Sensor data: {data.sensordata}")
+```

@@ -1,0 +1,521 @@
+---
+title: "MJX Python API"
+description: "Reference for mujoco.mjx — the JAX-based, hardware-accelerated MuJoCo backend for differentiable and batched physics simulation."
+---
+
+MJX is a JAX reimplementation of MuJoCo that runs on GPUs and TPUs and supports batched, JIT-compiled, and differentiable simulation. It is distributed as the `mujoco-mjx` package on PyPI and lives in the `mujoco.mjx` namespace.
+
+```bash
+pip install mujoco-mjx
+```
+
+```python
+import mujoco
+from mujoco import mjx
+```
+
+<Note>
+  MJX shares the same MJCF model files and `mujoco.MjModel` / `mujoco.MjData` types as the standard Python bindings. MJX-specific types (`mjx.Model`, `mjx.Data`) are device-resident JAX array containers.
+</Note>
+
+---
+
+## Device transfer
+
+### put_model
+
+```python
+mjx.put_model(
+    mj_model: mujoco.MjModel,
+    impl: str | mjx.Impl = None,
+    device: jax.Device = None,
+) -> mjx.Model
+```
+
+Transfer a compiled `mujoco.MjModel` onto the target device and return an `mjx.Model`. The model is frozen after transfer; use `mujoco.MjModel` for editing.
+
+```python
+mj_model = mujoco.MjModel.from_xml_path('robot.xml')
+mjx_model = mjx.put_model(mj_model)
+```
+
+The `impl` argument selects the backend:
+- `"jax"` (default on CPU/GPU/TPU) — pure JAX implementation, fully differentiable and vmap-able
+- `"warp"` — NVIDIA Warp implementation, requires a CUDA GPU and `warp-lang`
+- `"cpp"` — C++ CPU implementation (useful for CPU-side batching)
+
+### make_data
+
+```python
+mjx.make_data(
+    model: mjx.Model,
+    impl: str | mjx.Impl = None,
+    device: jax.Device = None,
+) -> mjx.Data
+```
+
+Allocate a zeroed `mjx.Data` on the same device as `model`. This is the standard way to create simulation state from scratch.
+
+```python
+mjx_data = mjx.make_data(mjx_model)
+```
+
+### put_data
+
+```python
+mjx.put_data(
+    mj_model: mujoco.MjModel,
+    mj_data: mujoco.MjData,
+    impl: str | mjx.Impl = None,
+    device: jax.Device = None,
+) -> mjx.Data
+```
+
+Transfer an existing `mujoco.MjData` state onto the device. Useful for initializing batched rollouts from a specific state.
+
+```python
+mj_data = mujoco.MjData(mj_model)
+mujoco.mj_forward(mj_model, mj_data)          # compute initial state
+mjx_data = mjx.put_data(mj_model, mj_data)    # copy to device
+```
+
+### get_data
+
+```python
+mjx.get_data(
+    mj_model: mujoco.MjModel,
+    mjx_data: mjx.Data,
+) -> mujoco.MjData
+```
+
+Copy an `mjx.Data` back to CPU as a `mujoco.MjData`. Useful for inspection or rendering.
+
+```python
+mj_data = mjx.get_data(mj_model, mjx_data)
+renderer.update_scene(mj_data)
+```
+
+---
+
+## Simulation functions
+
+All MJX simulation functions are **pure functions** — they take data as input and return a new `mjx.Data` rather than mutating in place. `mjx.Data` is immutable; use `.replace()` to update individual fields.
+
+### step
+
+```python
+mjx.step(model: mjx.Model, data: mjx.Data) -> mjx.Data
+```
+
+Advance simulation by one timestep. Equivalent to `mujoco.mj_step` but pure and JIT-friendly.
+
+```python
+mjx_data = mjx.step(mjx_model, mjx_data)
+```
+
+### forward
+
+```python
+mjx.forward(model: mjx.Model, data: mjx.Data) -> mjx.Data
+```
+
+Compute full forward dynamics without advancing time. Populates all kinematic, dynamic, and sensor fields.
+
+```python
+mjx_data = mjx.forward(mjx_model, mjx_data)
+```
+
+### kinematics
+
+```python
+mjx.kinematics(model: mjx.Model, data: mjx.Data) -> mjx.Data
+```
+
+Compute forward kinematics only (positions and orientations of bodies, geoms, sites, cameras) without dynamics.
+
+### collision
+
+```python
+mjx.collision(model: mjx.Model, data: mjx.Data) -> mjx.Data
+```
+
+Run the collision detection pipeline and populate contact fields. Requires kinematics to have been computed first.
+
+### Additional pipeline functions
+
+| Function | Description |
+|----------|-------------|
+| `mjx.fwd_position(model, data)` | Position-dependent computations (kinematics, tendon lengths) |
+| `mjx.fwd_velocity(model, data)` | Velocity-dependent computations (Coriolis, fluid forces) |
+| `mjx.fwd_actuation(model, data)` | Actuator computations |
+| `mjx.fwd_acceleration(model, data)` | Solve for acceleration after constraint forces |
+| `mjx.euler(model, data)` | Semi-implicit Euler integration step |
+| `mjx.rungekutta4(model, data)` | RK4 integration step |
+| `mjx.implicit(model, data)` | Fully implicit integration step |
+| `mjx.passive(model, data)` | Passive force computation |
+| `mjx.inverse(model, data)` | Inverse dynamics |
+| `mjx.solve(model, data)` | Constraint solver |
+
+---
+
+## mjx.Model and mjx.Data
+
+### mjx.Model
+
+`mjx.Model` is a PyTree of JAX arrays representing the compiled model on device. It mirrors the fields of `mujoco.MjModel` but as JAX arrays.
+
+```python
+print(mjx_model.nq)         # int
+print(mjx_model.geom_rgba)  # jnp.ndarray shape (ngeom, 4)
+```
+
+`mjx.Model` is immutable. To modify model parameters (e.g., for domain randomization), use `.replace()`:
+
+```python
+# Randomize gravity along the z axis
+new_model = mjx_model.replace(
+    opt=mjx_model.opt.replace(gravity=jnp.array([0, 0, -9.81 + noise]))
+)
+```
+
+### mjx.Data
+
+`mjx.Data` is a PyTree of JAX arrays representing the simulation state. It is immutable — every simulation function returns a new `mjx.Data`.
+
+**Key fields:**
+
+| Field | Shape | Description |
+|-------|-------|-------------|
+| `time` | `()` | Simulation time |
+| `qpos` | `(nq,)` | Generalized positions |
+| `qvel` | `(nv,)` | Generalized velocities |
+| `qacc` | `(nv,)` | Generalized accelerations |
+| `ctrl` | `(nu,)` | Control inputs |
+| `act` | `(na,)` | Actuator activations |
+| `xpos` | `(nbody, 3)` | Body Cartesian positions |
+| `xquat` | `(nbody, 4)` | Body orientations (quaternion) |
+| `xmat` | `(nbody, 9)` | Body orientation matrices |
+| `geom_xpos` | `(ngeom, 3)` | Geom Cartesian positions |
+| `site_xpos` | `(nsite, 3)` | Site Cartesian positions |
+| `sensordata` | `(nsensordata,)` | Sensor readings |
+| `contact` | structured array | Active contacts |
+
+Updating fields:
+
+```python
+mjx_data = mjx_data.replace(ctrl=jnp.array([0.5, -0.3, 0.1]))
+```
+
+---
+
+## Batched simulation
+
+MJX is designed for massively parallel batched simulation using `jax.vmap`. A single GPU can simulate thousands of environments simultaneously.
+
+### Simple batch example
+
+```python
+import jax
+import jax.numpy as jnp
+from mujoco import mjx
+
+mj_model = mujoco.MjModel.from_xml_path('robot.xml')
+mjx_model = mjx.put_model(mj_model)
+
+@jax.vmap
+def simulate_once(ctrl):
+    """Simulate one step with a given control, starting from rest."""
+    data = mjx.make_data(mjx_model)
+    data = data.replace(ctrl=ctrl)
+    data = mjx.step(mjx_model, data)
+    return data.qpos
+
+# 1024 random control vectors in parallel
+batch_ctrl = jax.random.uniform(
+    jax.random.PRNGKey(0),
+    shape=(1024, mj_model.nu),
+    minval=-1.0,
+    maxval=1.0,
+)
+
+# JIT-compile and run — executes as a single fused kernel on GPU
+batch_qpos = jax.jit(simulate_once)(batch_ctrl)
+print(batch_qpos.shape)   # (1024, nq)
+```
+
+### Multi-step batched rollout
+
+```python
+@jax.jit
+def rollout(ctrl_seq):
+    """Roll out a trajectory given a sequence of controls.
+
+    Args:
+        ctrl_seq: shape (T, nu) — T control steps
+
+    Returns:
+        traj: shape (T, nq) — resulting qpos trajectory
+    """
+    def step(carry, ctrl):
+        data = carry.replace(ctrl=ctrl)
+        data = mjx.step(mjx_model, data)
+        return data, data.qpos
+
+    init_data = mjx.make_data(mjx_model)
+    _, traj = jax.lax.scan(step, init_data, ctrl_seq)
+    return traj
+
+T = 500
+ctrl_seq = jnp.zeros((T, mj_model.nu))
+traj = rollout(ctrl_seq)   # shape (T, nq)
+```
+
+### Batched rollout with vmap + scan
+
+```python
+@jax.jit
+@jax.vmap
+def batch_rollout(init_qpos):
+    """Rollout from different initial conditions."""
+    def step(data, _):
+        data = mjx.step(mjx_model, data)
+        return data, data.qpos
+
+    init_data = mjx.make_data(mjx_model)
+    init_data = init_data.replace(qpos=init_qpos)
+    _, traj = jax.lax.scan(step, init_data, None, length=200)
+    return traj
+
+# 256 different initial positions
+init_qpos = jax.random.normal(jax.random.PRNGKey(1), (256, mj_model.nq))
+trajs = batch_rollout(init_qpos)   # shape (256, 200, nq)
+```
+
+---
+
+## Differentiable physics
+
+Because MJX is written in JAX, gradients flow through the simulation. This enables policy gradient methods, trajectory optimization, and system identification directly through the physics.
+
+### Gradient through a single step
+
+```python
+import jax
+
+@jax.jit
+@jax.grad
+def loss_wrt_ctrl(ctrl):
+    data = mjx.make_data(mjx_model)
+    data = data.replace(ctrl=ctrl)
+    data = mjx.step(mjx_model, data)
+    # Minimize sum of squared positions
+    return jnp.sum(data.qpos ** 2)
+
+ctrl = jnp.zeros(mj_model.nu)
+grad = loss_wrt_ctrl(ctrl)
+print(grad.shape)   # (nu,)
+```
+
+### Gradient through a trajectory (scan + grad)
+
+```python
+@jax.jit
+def rollout_loss(ctrl_seq):
+    def step(data, ctrl):
+        data = data.replace(ctrl=ctrl)
+        data = mjx.step(mjx_model, data)
+        cost = jnp.sum(data.qpos ** 2) + 0.01 * jnp.sum(ctrl ** 2)
+        return data, cost
+
+    init_data = mjx.make_data(mjx_model)
+    _, costs = jax.lax.scan(step, init_data, ctrl_seq)
+    return jnp.mean(costs)
+
+T  = 100
+ctrl_seq = jnp.zeros((T, mj_model.nu))
+
+# Gradient of total cost with respect to the entire control sequence
+grad_fn = jax.jit(jax.grad(rollout_loss))
+grads   = grad_fn(ctrl_seq)   # shape (T, nu)
+```
+
+### Simple trajectory optimization
+
+```python
+import optax
+
+optimizer = optax.adam(learning_rate=1e-3)
+ctrl_seq  = jnp.zeros((T, mj_model.nu))
+opt_state = optimizer.init(ctrl_seq)
+
+grad_fn = jax.jit(jax.value_and_grad(rollout_loss))
+
+for i in range(200):
+    loss, grads = grad_fn(ctrl_seq)
+    updates, opt_state = optimizer.update(grads, opt_state)
+    ctrl_seq = optax.apply_updates(ctrl_seq, updates)
+    if i % 20 == 0:
+        print(f"step {i}: loss={loss:.4f}")
+```
+
+---
+
+## State management
+
+MJX provides utilities to get and set raw state vectors, analogous to `mjtState` in the C API:
+
+```python
+# Get full physics state as a flat array
+state = mjx.get_state(mjx_model, mjx_data)          # jnp.ndarray
+
+# Set state from a flat array
+mjx_data = mjx.set_state(mjx_model, mjx_data, state)
+
+# Size of the full physics state vector
+n = mjx.state_size(mjx_model)
+```
+
+---
+
+## Domain randomization
+
+`mjx.Model` supports `.replace()` to efficiently vary model parameters across a batch of environments:
+
+```python
+import jax
+import jax.numpy as jnp
+
+def randomize_model(rng):
+    """Return an mjx.Model with randomized physical parameters."""
+    rng, k1, k2 = jax.random.split(rng, 3)
+
+    # Randomize geom friction (shape: ngeom x 3)
+    friction = mjx_model.geom_friction * (
+        1.0 + 0.1 * jax.random.normal(k1, mjx_model.geom_friction.shape)
+    )
+
+    # Randomize body mass (shape: nbody)
+    mass = mjx_model.body_mass * (
+        1.0 + 0.05 * jax.random.normal(k2, mjx_model.body_mass.shape)
+    )
+
+    return mjx_model.replace(geom_friction=friction, body_mass=mass)
+
+# Create 512 randomized models in parallel
+rngs = jax.random.split(jax.random.PRNGKey(0), 512)
+rand_models = jax.vmap(randomize_model)(rngs)
+
+# Run batched simulation across all randomized models
+@jax.jit
+@jax.vmap
+def simulate(model, ctrl):
+    data = mjx.make_data(model)
+    data = data.replace(ctrl=ctrl)
+    data = mjx.step(model, data)
+    return data.qpos
+
+ctrls = jnp.zeros((512, mj_model.nu))
+qpos  = simulate(rand_models, ctrls)
+```
+
+---
+
+## Rendering with MJX
+
+MJX supports GPU-accelerated rendering via the `mjx.render` function (requires `warp-lang`):
+
+```python
+# Create a render context (requires Warp backend)
+context = mjx.create_render_context(mjx_model, height=240, width=320)
+
+# Render the current scene
+rgb   = mjx.get_rgb(context)    # jnp.ndarray (H, W, 3) uint8
+depth = mjx.get_depth(context)  # jnp.ndarray (H, W) float32
+```
+
+For standard CPU rendering, transfer data back and use `mujoco.Renderer`:
+
+```python
+mj_data = mjx.get_data(mj_model, mjx_data)
+renderer.update_scene(mj_data)
+frame = renderer.render()
+```
+
+---
+
+## Unsupported features
+
+<Warning>
+  Not all MuJoCo features are implemented in MJX. Attempting to use unsupported features will raise `NotImplementedError` during `mjx.put_model`.
+</Warning>
+
+The JAX backend currently does not support:
+
+- The `IMPLICIT` integrator (use `IMPLICITFAST` instead)
+- The `override` contact parameter enable flag (`mjENBL_OVERRIDE`)
+- Fluid drag with the `IMPLICITFAST` integrator
+- Some contact types: `mjCON_PYRAMID` cone friction (use `mjCON_ELLIPTIC`)
+- Tendons with pulleys (`spatial` tendons wrapping around `geom`)
+- The `MIDPHASE` broadphase (overridden automatically)
+- `mjtEnableBit.mjENBL_ISLAND` (contact islands)
+- `mjtEnableBit.mjENBL_FWDINV` (forward/inverse comparison)
+- `mjtEnableBit.mjENBL_ENERGY` (energy computation)
+
+---
+
+## Complete end-to-end example
+
+```python
+import jax
+import jax.numpy as jnp
+import mujoco
+from mujoco import mjx
+
+XML = """
+<mujoco model="double_pendulum">
+  <option timestep="0.002" integrator="RK4"/>
+  <worldbody>
+    <body name="link1" pos="0 0 0">
+      <joint name="j1" type="hinge" axis="0 1 0"/>
+      <geom type="capsule" size="0.02" fromto="0 0 0  0 0 0.5"/>
+      <body name="link2" pos="0 0 0.5">
+        <joint name="j2" type="hinge" axis="0 1 0"/>
+        <geom type="capsule" size="0.015" fromto="0 0 0  0 0 0.4"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor joint="j1" gear="1" ctrllimited="true" ctrlrange="-2 2"/>
+    <motor joint="j2" gear="1" ctrllimited="true" ctrlrange="-2 2"/>
+  </actuator>
+</mujoco>
+"""
+
+mj_model  = mujoco.MjModel.from_xml_string(XML)
+mjx_model = mjx.put_model(mj_model)
+
+@jax.jit
+@jax.vmap
+def run_episode(init_qpos, ctrl_seq):
+    """Run a fixed-length episode from an initial qpos."""
+    def step(data, ctrl):
+        data = data.replace(ctrl=ctrl)
+        data = mjx.step(mjx_model, data)
+        return data, (data.qpos, data.sensordata)
+
+    data = mjx.make_data(mjx_model)
+    data = data.replace(qpos=init_qpos)
+    _, (qpos_traj, sensor_traj) = jax.lax.scan(step, data, ctrl_seq)
+    return qpos_traj, sensor_traj
+
+# 64 parallel episodes, 500 steps each
+B, T = 64, 500
+init_qpos = jax.random.normal(jax.random.PRNGKey(0), (B, mj_model.nq)) * 0.1
+ctrl_seq  = jax.random.uniform(
+    jax.random.PRNGKey(1), (B, T, mj_model.nu), minval=-1.0, maxval=1.0
+)
+
+qpos_trajs, sensor_trajs = run_episode(init_qpos, ctrl_seq)
+print(f"qpos trajectories: {qpos_trajs.shape}")    # (64, 500, nq)
+print(f"sensor trajectories: {sensor_trajs.shape}") # (64, 500, nsensordata)
+```

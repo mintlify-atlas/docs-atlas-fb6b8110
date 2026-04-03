@@ -1,0 +1,132 @@
+---
+title: "Overview"
+description: "Core design philosophy, data structures, model instances, and key elements of the MuJoCo physics engine."
+---
+
+MuJoCo (**Mu**lti-**Jo**int dynamics with **Co**ntact) is a general-purpose physics engine designed for fast and accurate simulation of articulated structures interacting with their environment. Initially developed by Roboti LLC, it was acquired and made freely available by DeepMind in October 2021 and open-sourced in May 2022.
+
+MuJoCo is a C/C++ library with a C API. The runtime module operates on low-level data structures preallocated by a built-in XML parser and compiler. Models are defined in the native **MJCF** scene description language or loaded from **URDF** files.
+
+## Design philosophy
+
+### Generalized coordinates with modern contact dynamics
+
+Physics engines have traditionally separated into two camps:
+
+- **Robotics/biomechanics engines** use efficient recursive algorithms in generalized (joint) coordinates but either omit contact dynamics or rely on spring-damper models that require very small time steps.
+- **Gaming engines** use a modern optimization-based approach for contact forces but operate in over-specified Cartesian coordinates, causing inaccuracies and instabilities for complex kinematic structures.
+
+MuJoCo was the first general-purpose engine to combine both: simulation in generalized coordinates together with optimization-based contact dynamics. Joints add degrees of freedom rather than removing them (the opposite of gaming-engine conventions), and the entire system state is represented in joint coordinates.
+
+### Convex contact dynamics
+
+Rather than solving a linear or non-linear complementarity problem (LCP or NCP) — both NP-hard — MuJoCo formulates contact dynamics as a **convex optimization problem**. This approach:
+
+- Supports soft contacts and other constraints with physically meaningful parameterization.
+- Has a uniquely-defined inverse, enabling data analysis and control applications such as inverse dynamics and trajectory optimization.
+- Offers a choice of solvers including a generalized projected Gauss-Seidel (PGS) method that handles elliptic friction cones.
+- Provides unified treatment of frictional contacts (including torsional and rolling friction), frictionless contacts, joint and tendon limits, dry friction, and equality constraints.
+
+<Note>
+MuJoCo's contact model is defined in continuous time, in terms of forces and accelerations. This makes it amenable to sophisticated numerical integration and well-defined backward in time — a requirement for certain optimization algorithms.
+</Note>
+
+## mjModel and mjData
+
+MuJoCo separates simulation parameters into two C structs at runtime.
+
+| Struct | Role | Mutability |
+|--------|------|-----------|
+| `mjModel` | Model description: geometry, topology, options | Constant after compilation |
+| `mjData` | Dynamic variables and intermediate results | Updated every time step |
+
+`mjModel` is constructed by the compiler. `mjData` is constructed at runtime given an `mjModel`. Because `mjData` acts as a scratch pad — functions read inputs from it and write outputs to it — no memory allocation occurs during simulation after the model is initialized.
+
+This separation makes it straightforward to simulate multiple models, or multiple states and controls for a single model, which in turn facilitates multi-threading for sampling and finite-difference Jacobians. All top-level API functions follow the pattern:
+
+```c
+void mj_step(const mjModel* m, mjData* d);
+```
+
+`mjData` contains the full simulation state: joint positions (`qpos`), joint velocities (`qvel`), actuator activations (`act`), and time. Derived quantities such as body positions, contact forces, and sensor readings are computed by the pipeline stages and stored in `mjData` fields.
+
+## Model instances and the compilation pipeline
+
+There are several representations called "model" in MuJoCo. The following table shows all combinations of level (high/low) and medium (file/memory):
+
+| | High level | Low level |
+|---|---|---|
+| **File** | MJCF / URDF (XML) | MJB (binary) |
+| **Memory** | `mjSpec` (C struct) | `mjModel` (C struct) |
+
+All runtime computations require `mjModel`. The high-level representations exist solely to be compiled into `mjModel`. The three paths to obtaining an `mjModel` are:
+
+```
+(text editor) → MJCF/URDF file → (MuJoCo parser → mjSpec → compiler) → mjModel
+(user code)   → mjSpec          → (MuJoCo compiler)                    → mjModel
+MJB file      → (model loader)                                         → mjModel
+```
+
+The `mjSpec` C struct is in one-to-one correspondence with the MJCF file format. The XML loader interprets MJCF or URDF, creates an `mjSpec`, and compiles it to `mjModel`. Users can also create `mjSpec` programmatically and save it back to MJCF or compile it directly. Compiled models can be saved as binary MJB files, but MJB files are version-specific and cannot be decompiled, so models should always be maintained as XML.
+
+<Note>
+MJCF and URDF files are loaded with `mj_loadXML`. MJB files are loaded with `mj_loadModel`. The compiled `mjModel` can be saved with `mj_saveModel`.
+</Note>
+
+## Key model elements
+
+<CardGroup cols={2}>
+  <Card title="Body" icon="cube">
+    Rigid bodies with mass and inertial properties. Bodies have two frames: a definition frame and an inertial frame aligned with principal axes. Bodies form the kinematic tree; without joints a body is welded to its parent.
+  </Card>
+  <Card title="Joint" icon="link">
+    Defined within bodies, joints create motion degrees of freedom between a body and its parent. Types: **ball** (3 DOF), **slide** (1 DOF linear), **hinge** (1 DOF angular), **free** (6 DOF floating). Multiple joints per body create composite joints without dummy bodies.
+  </Card>
+  <Card title="Geom" icon="shapes">
+    3D shapes rigidly attached to bodies for collision detection, rendering, and inertia inference. Primitive types: plane, sphere, capsule, ellipsoid, cylinder, box. Also supports meshes and height fields via asset references.
+  </Card>
+  <Card title="Site" icon="map-pin">
+    Lightweight geoms representing locations of interest within a body frame. Sites do not participate in collision detection or inertia inference but are used to route tendons, position sensors, and define slider-crank endpoints.
+  </Card>
+  <Card title="Actuator" icon="zap">
+    Three-component model: **transmission** (how the actuator attaches — joint, tendon, slider-crank, site, or body), **activation dynamics** (optional internal state for muscles, cylinders), and **force generation** (maps scalar control to scalar force via gain and bias parameters).
+  </Card>
+  <Card title="Sensor" icon="radio">
+    Simulated sensor data written to `mjData.sensordata`. Types include touch sensors, IMUs, force-torque sensors, joint/tendon position and velocity sensors, actuator sensors, motion capture markers, magnetometers, and a user-defined sensor slot.
+  </Card>
+  <Card title="Tendon" icon="git-fork">
+    Scalar length elements for actuation, limits, equality constraints, and spring-dampers. **Fixed** tendons are linear combinations of joint positions. **Spatial** tendons follow minimum-path-length strings through via-points and wrapping surfaces (spheres and cylinders).
+  </Card>
+  <Card title="Equality constraint" icon="equal">
+    Constraints beyond the kinematic tree structure: **connect** (ball joint between two bodies), **weld** (fully fix two bodies), **joint** (lock or couple scalar joints via polynomial), **tendon** (constrain tendon length), and flex edge constraints.
+  </Card>
+</CardGroup>
+
+### Stand-alone elements
+
+Several elements are defined outside the kinematic tree because they span or do not belong to individual bodies:
+
+- **Tendon** — spatial or fixed length elements used for actuation, limits, or spring-dampers.
+- **Actuator** — forces applied through transmissions; results stored in `mjData.qfrc_actuator`.
+- **Sensor** — produces data in `mjData.sensordata`; not used by internal computations.
+- **Equality** — additional constraints enforced by the constraint solver alongside contact forces.
+- **Flex** — deformable 1D, 2D, or 3D meshes constructed from connected bodies; support collisions and passive shape-preservation forces.
+- **Contact pair / Contact exclude** — explicit overrides to the automatic collision filtering mechanism.
+- **Keyframe** — snapshot of simulation state variables (positions, velocities, activations, time) for resetting to points of interest.
+
+## Clarifications
+
+### Divergence
+
+Divergence (state elements growing toward infinity, flagged as `mjWARN_BADQACC`) is endemic to all physics simulation. It is not necessarily indicative of a bug — it usually means the time step is too large for the chosen integrator. The recommended fix is to reduce the time step and/or switch to a more stable integrator such as `implicitfast`. Rare divergence can actually indicate a well-tuned model operating near its stability boundary.
+
+### Unit-agnostic design
+
+MuJoCo does not specify physical units. The user may interpret the model in any consistent system (MKS, CGS, etc.). Two MKS-like defaults exist: gravity defaults to `(0, 0, -9.81)` and geom density defaults to `1000` (water density in MKS). All angular quantities in `mjModel` and `mjData` are in radians, even when MJCF input uses degrees.
+
+### Surprising collisions
+
+MuJoCo excludes collisions between geoms belonging to body pairs with a direct parent-child relationship. However, **this exclusion does not apply if the parent is a static body** (the world body, or a body without degrees of freedom relative to the world). This means that commenting out the root joint of a floating-base model causes the base body to become static, which can introduce new unexpected collisions. Solutions:
+
+1. Keep the root joint and disable gravity and/or add fluid viscosity instead.
+2. Use `contype` / `conaffinity` attributes or an explicit `exclude` directive to filter unwanted contacts.
